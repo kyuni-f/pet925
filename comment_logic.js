@@ -11,6 +11,16 @@
  */
 
 /**
+ * common.js の normalize。module.exports があると型上は見えないので、ここだけ @ts-ignore する。
+ * @param {*} str
+ * @returns {string}
+ */
+function normalizeText(str) {
+    // @ts-ignore
+    return normalize(str);
+}
+
+/**
  * comments.csv の行配列から、"category:key" -> [comment, ...] の逆引きマップを作る。
  * @param {CommentRow[]} [commentsData] 省略時はグローバルの `comments`（data_master.js由来）を使う
  * @returns {Record<string, string[]>}
@@ -48,6 +58,7 @@ function getTagDisplaySearchTerms(displayName) {
     const name = String(displayName || '');
     /** @type {string[]} */
     const terms = [];
+    /** @param {*} raw */
     const add = (raw) => {
         const t = String(raw || '').trim();
         if (t) terms.push(t);
@@ -67,8 +78,7 @@ function getTagDisplaySearchTerms(displayName) {
  * @returns {boolean}
  */
 function isTagNameAlias(extraNorm) {
-    // @ts-ignore
-    return extraNorm === normalize('グレインフリー');
+    return extraNorm === normalizeText('グレインフリー');
 }
 
 /**
@@ -80,11 +90,11 @@ function isTagNameAlias(extraNorm) {
  * @returns {string[]}
  */
 function getCondSearchTerms(tagKey, displayName, keywordsMap, keywordKeys) {
-    const strippedNorm = normalize(String(displayName || '').replace(/\s*\([^)]*\)\s*/g, ' '));
+    const strippedNorm = normalizeText(String(displayName || '').replace(/\s*\([^)]*\)\s*/g, ' '));
     const terms = getTagDisplaySearchTerms(displayName);
     const extras = Array.isArray(keywordsMap[tagKey]) ? keywordsMap[tagKey] : [];
     extras.forEach(extra => {
-        const extraNorm = normalize(extra);
+        const extraNorm = normalizeText(extra);
         // 「避妊」が diet の自動タグ語でも、keywordコメントがある話題はタグ解説に寄せない
         if (keywordKeys.has(extraNorm) && strippedNorm.indexOf(extraNorm) === -1 && !isTagNameAlias(extraNorm)) return;
         terms.push(extra);
@@ -95,23 +105,23 @@ function getCondSearchTerms(tagKey, displayName, keywordsMap, keywordKeys) {
 /**
  * 検索欄の文字から、紐付ける cond タグ ID を返す（ボタンを押していなくても可）。
  * 表示名と rules.csv 由来の別名（tagKeywords）を見る。専用keyword（避妊など）はタグに吸い寄せない。
- * @param {string} searchVal
+ * @param {string} [searchVal]
  * @param {Record<string, Record<string, string>>} [tagMasterData]
  * @param {Record<string, string[]>} [tagKeywordsData]
  * @param {CommentRow[]} [commentsData]
  * @returns {string[]}
  */
 function findCondKeysFromSearch(searchVal, tagMasterData, tagKeywordsData, commentsData) {
-    // @ts-ignore
-    const q = normalize(searchVal);
+    const q = normalizeText(searchVal);
     if (!q) return [];
 
     const master = tagMasterData || (typeof tagMaster !== 'undefined' ? tagMaster : {});
+    /** @type {Record<string, string>} */
     const condMap = master && master.cond ? master.cond : {};
     const keywordsMap = tagKeywordsData || (typeof tagKeywords !== 'undefined' ? tagKeywords : {});
     const rows = commentsData || (typeof comments !== 'undefined' ? comments : []);
     const keywordKeys = new Set(
-        rows.filter(row => row.category === 'keyword').map(row => normalize(row.key)).filter(Boolean)
+        rows.filter(row => row.category === 'keyword').map(row => normalizeText(row.key)).filter(Boolean)
     );
 
     /** @type {string[]} */
@@ -119,7 +129,7 @@ function findCondKeysFromSearch(searchVal, tagMasterData, tagKeywordsData, comme
     Object.keys(condMap).forEach(tagKey => {
         const terms = getCondSearchTerms(tagKey, condMap[tagKey], keywordsMap, keywordKeys);
         const hit = terms.some(term => {
-            const t = normalize(term);
+            const t = normalizeText(term);
             return t.length >= 2 && q.indexOf(t) !== -1;
         });
         if (hit) found.push(tagKey);
@@ -181,28 +191,27 @@ function pickStoreComments(filters, searchVal, tagMasterData, tagKeywordsData, c
  */
 function pickKeywordComments(searchVal, commentsData, tagMasterData, tagKeywordsData) {
     const rows = commentsData || (typeof comments !== 'undefined' ? comments : []);
-    // @ts-ignore common.js のグローバル。module.exports があると型上は見えない
-    const normalizedSearch = normalize(searchVal);
+    const normalizedSearch = normalizeText(searchVal);
     if (!normalizedSearch) return [];
 
     const condKeys = findCondKeysFromSearch(searchVal, tagMasterData, tagKeywordsData, rows);
     const master = tagMasterData || (typeof tagMaster !== 'undefined' ? tagMaster : {});
+    /** @type {Record<string, string>} */
     const condMap = master && master.cond ? master.cond : {};
     const keywordsMap = tagKeywordsData || (typeof tagKeywords !== 'undefined' ? tagKeywords : {});
     const keywordKeys = new Set(
-        rows.filter(row => row.category === 'keyword').map(row => normalize(row.key)).filter(Boolean)
+        rows.filter(row => row.category === 'keyword').map(row => normalizeText(row.key)).filter(Boolean)
     );
     const covered = new Set();
     condKeys.forEach(tagKey => {
         getCondSearchTerms(tagKey, condMap[tagKey], keywordsMap, keywordKeys).forEach(term => {
-            covered.add(normalize(term));
+            covered.add(normalizeText(term));
         });
     });
 
     const matched = rows.filter(row => {
         if (row.category !== 'keyword') return false;
-        // @ts-ignore
-        const keyNorm = normalize(row.key);
+        const keyNorm = normalizeText(row.key);
         if (!keyNorm || normalizedSearch.indexOf(keyNorm) === -1) return false;
         if (covered.has(keyNorm)) return false;
         return true;
@@ -231,8 +240,7 @@ function pickPopularSearchWords(rows, max) {
     source.forEach(row => {
         const word = (row && row.word ? String(row.word) : '').trim();
         if (!word) return;
-        // @ts-ignore common.js のグローバル
-        const key = normalize(word);
+        const key = normalizeText(word);
         if (!key || seen.has(key)) return;
         seen.add(key);
         words.push(word);

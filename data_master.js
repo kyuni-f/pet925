@@ -1,4 +1,4 @@
-const siteVersion = '20260927011058';
+const siteVersion = '20261008192356';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -178,16 +178,31 @@ const popular_searches = [
 ];
 const keyword_chips = [
     {
-        "keyword": "超小型犬"
+        "keyword": "超小型"
     },
     {
-        "keyword": "小型犬"
+        "keyword": "小型"
     },
     {
-        "keyword": "中型犬"
+        "keyword": "中型"
     },
     {
-        "keyword": "大型犬"
+        "keyword": "大型"
+    },
+    {
+        "keyword": "認知"
+    },
+    {
+        "keyword": "サーモン"
+    },
+    {
+        "keyword": "ビーフ"
+    },
+    {
+        "keyword": "心臓"
+    },
+    {
+        "keyword": "玄米"
     }
 ];
 const comments = [

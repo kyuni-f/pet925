@@ -342,26 +342,29 @@ function collectHitKeywords(item) {
     });
 }
 
-function renderSearchHitHtml(item) {
-    const condTags = (item.tags || []).filter(t => tagMaster.cond && tagMaster.cond[t]);
-    const tagChips = condTags.length
-        ? condTags.map(t => `<span class="tag">${condChipLabel(t)}</span>`).join('')
-        : '<span class="search-hit-empty">お悩みタグなし</span>';
-    const keywords = collectHitKeywords(item);
-    let html = `<div class="search-hit">
-        <div class="search-hit-row">
-            <span class="search-hit-kicker">タグ</span>
-            <div class="search-hit-chips">${tagChips}</div>
-        </div>`;
-    if (keywords.length) {
-        const kwChips = keywords.map(k => `<span class="tag tag-keyword">${escapeCardText(k)}</span>`).join('');
-        html += `<div class="search-hit-row">
-            <span class="search-hit-kicker">キーワード</span>
-            <div class="search-hit-chips">${kwChips}</div>
-        </div>`;
+function renderCardDescHtml(desc) {
+    const fullDesc = escapeCardText(desc || '');
+    const TRUNCATE_LENGTH = 150;
+    if (!fullDesc) return '';
+    if (fullDesc.length > TRUNCATE_LENGTH) {
+        const displayDesc = fullDesc.substring(0, TRUNCATE_LENGTH) + '...';
+        return `<p class="description is-long">
+                    <span class="short-desc">${displayDesc}</span>
+                    <span class="full-desc" style="display:none;">${fullDesc}</span>
+                    <button class="read-more-btn" onclick="toggleDescription(this)">続きを読む</button>
+                </p>`;
     }
-    html += '</div>';
-    return html;
+    return `<p class="description">${fullDesc}</p>`;
+}
+
+function renderCardTagListHtml(item) {
+    const condTags = (item.tags || []).filter(t => tagMaster.cond && tagMaster.cond[t]);
+    const tagChips = condTags.map(t => `<span class="tag">${condChipLabel(t)}</span>`).join('');
+    const keywords = collectHitKeywords(item);
+    const kwHtml = keywords.length
+        ? `<div class="keyword-box"><span class="tag-keyword-label">キーワード</span><div class="keyword-chips">${keywords.map(k => `<span class="tag tag-keyword">${escapeCardText(k)}</span>`).join('')}</div></div>`
+        : '';
+    return `<div class="card-tags"><div class="tag-list">${tagChips}</div>${kwHtml}</div>`;
 }
 
 function trackEvent(category, action, label, extraParams = {}) { // Google Analytics (GA4) にイベントを送信
@@ -852,7 +855,8 @@ function handleWorkerResults(data) { // Web Workerからの検索結果を受け
             productName = productName.replace(displayBrandName, '').trim();
         }
 
-        const descHtml = renderSearchHitHtml(item);
+        const descHtml = renderCardDescHtml(item.desc);
+        const tagListHtml = renderCardTagListHtml(item);
 
         const isFav = favorites.includes(item.id);
         const favTooltip = isFav ? 'お気に入りから削除' : 'お気に入りに追加';
@@ -867,7 +871,7 @@ function handleWorkerResults(data) { // Web Workerからの検索結果を受け
         const promoHtml = (item.promo && item.promo !== '#') ? `<span class="promo-text">${item.promo}</span>` : '';
         const brandBadgeHtml = displayBrandName ? `<span class="brand-badge">${displayBrandName}</span>` : '';
 
-        card.innerHTML = `<div class="img-container">${(item.label && item.label !== '#') ? `<div class="featured-badge">${item.label}</div>` : ''}<img src="${imageSrc}" alt="${altName}" onload="if(this.naturalWidth <= 1) { tryNextImageSource(this, \`${safeImg}\`, defaultImg); } " onerror="tryNextImageSource(this, \`${safeImg}\`, defaultImg)" loading="lazy" decoding="async" onclick="openImageModal(this.src, '${safeName}')" style="cursor: zoom-in"></div><button class="card-fav-btn ${isFav ? 'active' : ''}" onclick="toggleFavorite('${safeId}', '${safeName}', this)" data-tooltip="${favTooltip}" aria-label="${favTooltip}">${isFav ? '❤' : '♡'}</button><div class="card-content">${brandBadgeHtml}<div class="${productName.length > nameLongThreshold ? 'product-name is-long' : 'product-name'}">${productName}</div>${descHtml}${promoHtml}<div class="shop-links">` +
+        card.innerHTML = `<div class="img-container">${(item.label && item.label !== '#') ? `<div class="featured-badge">${item.label}</div>` : ''}<img src="${imageSrc}" alt="${altName}" onload="if(this.naturalWidth <= 1) { tryNextImageSource(this, \`${safeImg}\`, defaultImg); } " onerror="tryNextImageSource(this, \`${safeImg}\`, defaultImg)" loading="lazy" decoding="async" onclick="openImageModal(this.src, '${safeName}')" style="cursor: zoom-in"></div><button class="card-fav-btn ${isFav ? 'active' : ''}" onclick="toggleFavorite('${safeId}', '${safeName}', this)" data-tooltip="${favTooltip}" aria-label="${favTooltip}">${isFav ? '❤' : '♡'}</button><div class="card-content">${brandBadgeHtml}<div class="${productName.length > nameLongThreshold ? 'product-name is-long' : 'product-name'}">${productName}</div>${descHtml}${promoHtml}${tagListHtml}<div class="shop-links">` +
             `<a href="${getSearchUrl('amz', item.brand, item.name, item.amz, item.jan)}" class="btn-shop btn-amz" target="_blank" onclick="trackEvent('Search', 'click', 'Amazon:Search')">Amazonで検索</a>` +
             `<a href="${getSearchUrl('rak', item.brand, item.name, item.rak, item.jan)}" class="btn-shop btn-rak" target="_blank" onclick="trackEvent('Search', 'click', 'Rakuten:Search')">楽天市場で検索</a>` +
             `<a href="${getSearchUrl('yah', item.brand, item.name, item.yah, item.jan)}" class="btn-shop btn-yah" target="_blank" onclick="trackEvent('Search', 'click', 'Yahoo:Search')">Yahoo!ショッピングで検索</a>` +

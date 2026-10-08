@@ -498,7 +498,9 @@ def generate_description_and_tags_via_gemini(product_name, maker_name, raw_descr
     以前は説明文生成(このAPI呼び出し)とタグ判定(rules.csvの完全一致)を別処理にしていたが、
     ①API呼び出しが2回に増えてレート制限に近づく ②rules.csvの完全一致はメーカー名表記の揺れに弱い、
     という理由から1回のAI呼び出しに統合した。
-    戻り値: {"description": "...", "tags": [...]} または None（失敗時。呼び出し元でルールベースにフォールバックする）
+    公式サイト検索やURL決定は行わない。楽天APIの元ネタが無い/不足している場合は説明文を空にし、
+    要確認として返す（失敗時は呼び出し元でルールベースにフォールバックする）。
+    戻り値: {"description": "...", "tags": [...], "needs_review": bool, "review_reason": "..."} または None
     """
     if not GEMINI_API_KEY:
         return None
@@ -506,8 +508,13 @@ def generate_description_and_tags_via_gemini(product_name, maker_name, raw_descr
     model_name = "gemini-2.5-flash"
     api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
 
-    # 元ネタがある場合はそれをプロンプトに含める
-    source_text = f"\n【参考: 商品説明の元ネタ】\n{raw_description[:500]}" if raw_description else ""
+    # 元ネタがある場合だけ説明文の事実確認に使う。無い場合はモデルの知識や推測で補わせない。
+    source_available = bool((raw_description or "").strip())
+    source_text = (
+        f"\n【楽天APIから取得した商品説明の元ネタ】\n{raw_description[:500]}"
+        if source_available
+        else "\n【楽天APIから取得した商品説明の元ネタ】\nなし"
+    )
 
     prompt = f"""あなたはペットフード比較サイトのデータ作成アシスタントです。
 以下の商品について、(1)特徴・おすすめポイントの説明文 と (2)当てはまるタグ を判定してください。
@@ -516,15 +523,20 @@ def generate_description_and_tags_via_gemini(product_name, maker_name, raw_descr
 【メーカー】{maker_name or "不明"}【JANコード】{jan}{source_text}
 
 【説明文のルール】
+- 事実の根拠にしてよいのは、商品名・メーカー名・上記の「商品説明の元ネタ」に明記された内容だけ
+- 学習済みの知識、JANコードからの推測、一般的なブランド傾向で、原材料・効果・特徴を補わない
+- 元ネタが無い、または安全に50〜70字を書けるだけの事実が無い場合は、descriptionを空文字にし、needs_reviewをtrueにする
+- 外部検索や公式サイトURLの推測は行わない。公式URLはCursorで別途確認する
 - 商品の特徴を具体的に（例：主原料、対応年齢、健康ケア）
 - 「どんな悩みを持つ犬・猫におすすめか」というユーザー視点を含める
 - 60文字程度（50〜70字）に収める
-- 宣伝文句や誇張表現は避ける
+- 確認できない効果、宣伝文句、誇張表現は書かない
 - 「穀物不使用」「涙やけ」などの日本語を読み物として含めてよい。ただしそれはタグ判定の根拠にしない
 
 【タグのルール】
 - 下記の「タグ一覧」に載っているキーだけを使うこと。一覧に無いタグは絶対に作らないこと
-- 判定材料は商品名・メーカー名・公式の元ネタだけ。これから書く短い説明文の単語からは付けないこと
+- 判定材料は商品名・メーカー名・楽天APIの商品説明の元ネタだけ。これから書く短い説明文の単語からは付けないこと
+- 明記されていないお悩みタグ（cond）は推測で付けないこと
 - 動物種（dog/cat。両方向けなら両方）と、年齢（all_ages/puppy/adult/senior のいずれか1つ）は必ず含めること
 
 【タグ一覧（key:日本語名）】
@@ -532,7 +544,7 @@ def generate_description_and_tags_via_gemini(product_name, maker_name, raw_descr
 
 【出力形式】
 説明や前置き、Markdownのコードブロック記号（```）は一切付けず、次のJSON形式のみを1行で出力してください。
-{{"description": "説明文をここに", "tags": ["key1", "key2"]}}"""
+{{"description": "説明文。根拠不足なら空文字", "tags": ["key1", "key2"], "needs_review": false, "review_reason": ""}}"""
 
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
     headers = {"Content-Type": "application/json"}
@@ -558,7 +570,27 @@ def generate_description_and_tags_via_gemini(product_name, maker_name, raw_descr
 
                 raw_tags = parsed.get("tags") or []
                 tags = [normalize_text(t) for t in raw_tags if isinstance(t, str) and t.strip()]
-                return {"description": desc, "tags": tags}
+                needs_review_raw = parsed.get("needs_review", False)
+                if isinstance(needs_review_raw, bool):
+                    needs_review = needs_review_raw
+                else:
+                    needs_review = str(needs_review_raw).strip().lower() in ("true", "1", "yes")
+                review_reason = str(parsed.get("review_reason") or "").strip()
+
+                # 元ネタ無しの商品は、モデルが説明文を返しても採用しない。
+                # 商品名だけでは具体的な原材料・効果を安全に検証できないため、必ず人の確認へ回す。
+                if not source_available:
+                    needs_review = True
+                    review_reason = review_reason or "楽天APIの商品説明が取得できず、説明文の事実確認ができません。"
+                if needs_review:
+                    desc = ""
+
+                return {
+                    "description": desc,
+                    "tags": tags,
+                    "needs_review": needs_review,
+                    "review_reason": review_reason,
+                }
         else:
             print(f"  ⚠️ Gemini API エラー {resp.status_code}")
     except (json.JSONDecodeError, ValueError) as e:
@@ -581,7 +613,10 @@ def resolve_description_and_tags(product_name, maker_name, raw_description, jan,
         if ai_result:
             tags = sorted({t for t in ai_result["tags"] if t in allowed_tags})
             if tags:
-                if ai_result["description"]:
+                if ai_result.get("needs_review"):
+                    reason = ai_result.get("review_reason") or "説明文の根拠が不足しています。"
+                    print(f"    ⚠️ 説明文は要確認のため空欄にします: {reason}")
+                elif ai_result["description"]:
                     print(f"    ✅ 説明文生成: {ai_result['description'][:40]}...")
                 print(f"    ✅ AIによるタグ判定: {' '.join(tags)}")
                 return ai_result["description"], tags
