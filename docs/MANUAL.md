@@ -16,8 +16,13 @@ flowchart TD
   start --> pub[サイトに出す]
 
   add --> jan["jan_list.csv に JAN を書く"]
+  add --> names["name_list.csv に brand と name を書く"]
   jan --> collect["npm run collect:all"]
+  names --> collectNames["npm run collect:names"]
   collect --> csv["data/products.csv に追加または一部更新"]
+  collectNames --> csv
+  collectNames --> page["ブラウザで直して CSVに反映"]
+  page --> csv
   csv --> review["products は ODS か CSV で目視"]
 
   fix --> descRewrite["説明だけ: npm run desc:helper"]
@@ -43,7 +48,8 @@ flowchart TD
 
 | 役割 | 担当 | やること | やらないこと |
 |---|---|---|---|
-| **集める** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグを取る | サイト用 JSON は作らない（`collect:all` なら続けてビルドする） |
+| **集める（JAN）** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグを取る | サイト用 JSON は作らない（`collect:all` なら続けてビルドする） |
+| **集める（商品名）** | `collect_from_names.py`（`npm run collect:names`） | ブランドと商品名から JAN・画像・説明・タグを取る。確認ページで5列を直して CSV に戻せる | サイト用 JSON は作らない。見送り（JAN が無い行）はボタンでは書けない |
 | **説明だけ取り直す** | `desc_helper.py`（`npm run desc:helper`） | 商品名＋任意の公式ページ事実から `desc` を生成。タグは変更しない | CSV への自動書き込み、名前・画像・タグの更新はしない |
 | **検品して配る形にする** | `csv_to_json.py`（`npm run build`） | CSV の検証、JSON / `data_master.js` の生成、`images/{JAN}` があれば採用。確認用に `build_report.html` を出力（必須タグ欠け・矛盾・商品名の硬い一致・お悩みタグなし。JAN形式などはターミナル。説明文ではタグを提案しない） | ネットから画像は取らない |
 | **リンクの生死を見る** | `check_links.py`（`npm run check:links`） | `img` と `a8` の URL が 404 や 1px になっていないか確認。結果を `check_links_report.html` に出力 | CSV は書き換えない。ビルドにも使わない |
@@ -53,7 +59,8 @@ flowchart TD
 
 | やりたいこと | 触る場所 | そのあと |
 |---|---|---|
-| 商品を増やす | `jan_list.csv` | `npm run collect:all` → 目視 → 必要なら §9 で公開 |
+| 商品を増やす（JANが分かっている） | `jan_list.csv` | `npm run collect:all` → 目視 → 必要なら §9 で公開 |
+| 商品を増やす（ブランドと商品名だけ） | `name_list.csv` | `npm run collect:names` → 確認ページで直して「CSVに反映」→ `npm run build` → 必要なら §9 で公開 |
 | 説明文だけを作り直す | `npm run desc:helper`（商品名を貼って生成 → `desc` に貼る。`tags` は触らない） | `npm run build` |
 | 画像URLだけ取り直す | `jan_list.csv` | `npm run collect:img`（名前・説明は上書きしない） |
 | 説明文・タグ・画像URLを直す | `data/products.csv`（または ODS の products） | `npm run build` |
@@ -61,7 +68,8 @@ flowchart TD
 | ビルドやリンクチェックの確認推奨・エラーを見る | `build_report.html` / `check_links_report.html`（実行後に自動生成） | ブラウザで開いて目視。必須欠け・矛盾・硬い一致はターミナル先頭10件、JAN形式などはターミナル全件 |
 | フィルターの名前を変える | `data/tags.csv` | `npm run build` |
 | フィルターの枠を足す | `data/categories.csv` に行を足し、`data/tags.csv` にその所属のタグを足す | `npm run build` |
-| 収集時に「グレインフリー」などで自動タグを付ける（AI未設定時のフォールバック） | `data/rules.csv` | 次回の `collect` |
+| 収集の要確認（公式ページ不明、年齢の食い違い、Geminiの失敗）を見る | `collect_review.txt`（`collect` のたびに上書き。Git管理外） | 目視。直すのは `products.csv` |
+| Item Search で優先するショップを足す | `data/image_shops.csv` に行を足す（上の行ほど優先） | 次回の `collect` |
 | 英語表記のブランド名や漢字の単語を、かな/カタカナ検索でもヒットさせる | `data/aliases.csv` | `npm run build` |
 | カードのキーワードチップに出す語を足す（小型犬など） | `data/keyword_chips.csv` | `npm run build` |
 | 店員コメントを足す／直す | `data/comments.csv` | `npm run build`。PC でも出る。改行はセルをダブルクォートで囲む。型は「説明→ポイント→注意→当サイトは」。タグ名の検索でも cond 解説が出る |
@@ -78,9 +86,9 @@ flowchart TD
 
 ## 2. 日常の3ルート
 
-### ルートA: 商品を増やす（推奨）
+### ルートA: JANが分かっている商品を増やす（推奨）
 
-JANコードさえ分かれば、楽天 / Yahoo / Gemini が商品行を作ります。
+JANコードから、楽天で画像と商品名を取り、公式ページをもとに説明文とタグを付けます。JANが無く、ブランドと商品名だけあるときは、直後のルートA2です。
 
 1. プロジェクト直下の `jan_list.csv` を、**今回処理したい JAN だけ**に書き換える（見出し行は不要）。
    ```
@@ -88,10 +96,31 @@ JANコードさえ分かれば、楽天 / Yahoo / Gemini が商品行を作り�
    4902418002439
    ```
 2. ターミナルで `npm run collect:all` を実行する。
-3. `data/products.csv` の末尾付近を開き、商品名・タグ・説明・画像を目視する。
+3. `collect_review.txt` と、処理した JAN の行を見て、商品名・タグ・説明・画像を目視する。CSV は JAN 順に並ぶ。
 4. 問題なければ §9 で公開。開発中の確認だけなら `npm start` のあとにブラウザで **Ctrl + F5**。
 
 `npm run collect` だけだと CSV 更新までです。サイトに出す JSON は別途 `npm run build` が必要です。`collect:all` はその両方を一度にやります。
+
+### ルートA2: ブランドと商品名から増やす
+
+JANが手元に無いとき用です。担当は `collect_from_names.py` です。JAN からの収集（ルートA）はそのまま残しています。
+
+1. プロジェクト直下の `name_list.csv` に、見出し付きで今回の商品だけを書く。容量は書かない。
+   ```
+   brand,name
+   アカナ,パピー スモールブリード
+   オリジン,オリジナル
+   ```
+2. ターミナルで `npm run collect:names` を実行する。楽天の Product Search は1商品につき1回で、その応答の JAN と画像を使う。
+3. ブラウザに確認ページが開く（通常は `http://127.0.0.1:8766`）。**このページを開いているあいだは、ターミナルを閉じない。** 終わるときは `Ctrl+C`。
+4. 商品名・ブランド・タグ・説明文・容量を直し、「CSVに反映」を押す。その JAN の5列だけが `data/products.csv` に戻る。画像と公式URLは変わらない。
+5. サイトに出す JSON は自動では作られない。`npm run build` を実行する。公開するなら §9。
+
+同じ JAN が既にある行は、収集の時点で名前・ブランド・タグ・説明文・画像を上書きします。確認ページには上書き前が出て、「既存の値を入れる」で入力欄に戻せます。同じ商品名で JAN が違う行は追加したまま、相手の JAN をページに出します。近い商品が無い、容量が読めない行は CSV に足さず、ページと `name_collect_review.txt` に出します。JAN が無いので「CSVに反映」では書けません。
+
+`name_list.csv` は実行後に空になりません。残したまま再実行すると、同じ JAN は再び上書きされます。手で直した説明がある商品は、リストから外してください。
+
+商品の原本を `pet925_master.ods` にしている場合、このあと古いシートをマクロで書き出すと、確認ページで戻した CSV が上書きされます。ODS を使うときは、直した内容をシート側にも残してください。
 
 ### ルートB: 既存データを直す
 
@@ -147,12 +176,13 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 1. **楽天 Product Search API (v2)** … 商品名・メーカー・説明・価格・画像。透かしの少ない `r.r10s.jp` を最優先。
 2. 名前は取れたが画像が無い場合、**画像だけ** Item Search → 容量違いの兄弟SKU → Yahoo の順で補完する（商品名はカタログのまま）。
-3. 製品そのものが取れなければ **楽天 Item Search API**（画像ありの出品を最大10件見て `r.r10s.jp` を優先）。
+3. 製品そのものが取れなければ **楽天 Item Search API**（画像ありの出品を最大10件見て `r.r10s.jp`、次に `data/image_shops.csv` の上から順のショップを優先）。
 4. それでも失敗したら **Yahoo!ショッピング API**（画像にショップロゴが入ることがある）。
-5. `.env` に `GEMINI_API_KEY` があれば、**説明文（約60字）とタグ候補を1回のAI呼び出しでまとめて**生成する。タグは `data/tags.csv` に登録済みのキーだけから選ばせる（一覧に無いタグは作らせない）。説明文は楽天APIの商品説明を事実確認用の元ネタにし、元ネタが無い/不足している場合は推測で埋めず空欄にして、ターミナルへ「要確認」の理由を出す。Geminiは公式サイト検索や`a8`入力をしない。`--img-only` ではスキップする。
-6. AI呼び出しが無い/失敗した場合は `data/rules.csv` の完全一致キーワードでタグだけ判定する（説明文は空のまま）。楽天から取れた情報だけでも行は作れる。
-7. メーカー名が取れたら `brand` 列にそのまま入れる。取れなければ空欄。
-8. `data/products.csv` に **新規追加**、または **既存 JAN の一部列を更新**する。最後に JAN 順へ並べ替えて保存する。
+5. 楽天の商品説明が無く、`a8` も未設定で `TAVILY_API_KEY` があるときは、容量を外した商品名に「公式」を足して Tavily の基本検索を1回行う。JANは検索語に入れない。モールを除いたページを Python が開き、メーカーの商品ページだと確定した URL だけを `a8` に入れる。`a8` がすでにあれば、その URL だけを開いて検索はしない。
+6. 公式ページの見出しを商品名にする。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
+7. `.env` に `GEMINI_API_KEY` があれば、表示行と説明の1段落だけを渡して説明文を1回書く。タグは Gemini に選ばせず、表示行と、説明文のうちページにも書いてある語からプログラムが決める。年齢や犬猫の表示が食い違うときは、そのタグを空にして `collect_review.txt` に出す。Gemini が失敗した行は、既存の説明文とタグを残す。`--img-only` ではこの段をスキップする。
+8. メーカー名が取れたら `brand` 列にそのまま入れる。取れなければ空欄。
+9. `data/products.csv` に **新規追加**、または **既存 JAN の一部列を更新**する。最後に JAN 順へ並べ替えて保存する。要確認は `collect_review.txt` に書く。
 
 画像だけ直したいときは `python3 auto_collect_all.py jan_list.csv --img-only`（または `npm run collect:img`）。名前・説明・タグは上書きしません。欠けている JAN だけリストに入れて実行してください。
 
@@ -161,7 +191,8 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 `jan_list.csv` の JAN がすでに `products.csv` にある場合、**丸ごとスキップはしません。** 次の列だけ自動取得結果で上書きします。
 
 - 上書きする: `name`, `brand`, `tags`, `desc`, `img`, `rak`, `rak_p`
-- 残す: `size`, `amz`, `yah`, `a8`, `label`, `promo`, `amz_p`, `yah_p`, `exclude_tags`
+- 空の `a8` だけ、今回確定した公式URLで埋める。すでに URL がある `a8` は残す
+- 残す: `size`（空または `#` のときだけ、商品名から外した容量を入れる）, `amz`, `yah`, `label`, `promo`, `amz_p`, `yah_p`, `exclude_tags`
 
 手で直した説明文や画像を、同じ JAN で再収集すると戻ってしまいます。再収集する前に、その JAN をリストから外してください。
 
@@ -174,7 +205,25 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 自動の商品名・タグ・ブランドは完璧ではありません。`pet925_master.ods` の `products` シートか `products.csv` で直してから公開してください。
 
-公式商品ページ（`a8`）は収集時に自動入力しません。必要なときにCursorへ「`a8`が未設定の商品について、公式・正規輸入元・公式オンラインストアを調べ、確信できないものは変更せず報告して」と依頼して確認します。
+公式商品ページ（`a8`）は、楽天に説明が無く `TAVILY_API_KEY` があるときだけ自動で探します。メーカーのページだと確定できた URL だけを入れ、通販店や判断できないページは `#` のままにします。すでに入っている `a8` は上書きしません。
+
+---
+
+## 3A. 商品名からの自動収集
+
+担当は `collect_from_names.py` です。手順の全体は §2 ルートA2です。必要な `.env` は §7 で、JAN 収集と同じキーです。
+
+### 内部の順番
+
+1. `name_list.csv` の「ブランド名＋商品名」で **楽天 Product Search API (v2)** を1回検索する。JAN では検索しない。
+2. メーカーが一致し、容量を外した名前が近いヒットだけ残す。先頭の1件は採用しない。`犬・ドッグ` と `猫・キャット` は容量違いを同じ商品とみなすときだけ外す。
+3. 残った中でグラム数が一番小さい製品を選ぶ。その `productCode` を JAN、同じ応答の画像 URL を `img` にする。
+4. 画像が空のときだけ、§3 と同じ画像補完（Item Search → 兄弟SKU → Yahoo）を使う。
+5. 公式ページ、説明文、タグは §3 の 5〜7 と同じ関数に渡す。`brand` 列は、リストに書いたブランド名を入れる。
+6. `data/products.csv` に新規追加、または既存 JAN を §3 と同じ列だけ更新する。要確認は `name_collect_review.txt` に書く。
+7. ブラウザの確認ページを開く。同じ JAN、同じ商品名、見送りを並べる。「CSVに反映」は `name` / `brand` / `tags` / `desc` / `size` だけを、その JAN の行へ書く。
+
+`npm run collect:names` はビルドしません。サイトに出すときは、確認ページを閉じたあと `npm run build` です。
 
 ---
 
@@ -219,9 +268,9 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 未登録の `key` を商品に書くと、ビルドがエラーで止まります。古いカテゴリ名 `pref` は使いません。
 
-### rules.csv（収集時のタグ自動判定 / フォールバック用）
+### rules.csv（検索の読みと、商品名の付け忘れ確認）
 
-商品名・メーカー名にキーワードがあれば、そのタグを付けます。
+収集のタグ付けには使いません。語は検索の読みと、ビルド時に商品名へ当てる付け忘れ確認に使います。
 
 | 列 | 例 |
 |---|---|
@@ -232,10 +281,20 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 **使われる場面は2つです（ビルド時に自動でタグを付け直すことはしません。説明文の単語でも提案しません）。**
 
-1. `auto_collect_all.py` で商品を収集するとき、`GEMINI_API_KEY` が無い/AI呼び出しに失敗したときのフォールバック判定
-2. `npm run build` 時、既にタグが付いている商品の検索を助ける読み・別名として（例: `digestive` タグが付いている商品は「おなか」でも検索にヒットする）。あわせて `build_report.html` の「商品名からの硬い一致」にも、商品名側のキーワードとして使う（説明文は見ない。タグは付けない）
+1. `npm run build` 時、既にタグが付いている商品の検索を助ける読み・別名として（例: `digestive` タグが付いている商品は「おなか」でも検索にヒットする）
+2. `build_report.html` の「商品名からの硬い一致」。商品名だけを見る。説明文は見ない。タグは付けない
 
-タグそのもの（バッジ表示・フィルター）は常に `products.csv` の `tags` 列に書かれているものだけが使われます。説明文に「穀物不使用」などと書いてもタグは付きません。商品名にキーワードがあるのにタグが無い場合だけ、確認推奨が出ます。誤検知を黙らせたいときだけ `exclude_tags` へ。
+タグそのもの（バッジ表示・フィルター）は常に `products.csv` の `tags` 列に書かれているものだけが使われます。ビルドは説明文の単語からタグを提案しません。収集だけが、公式ページにも同じ語があるとき、その語をお悩みタグに使います。商品名にキーワードがあるのにタグが無い場合だけ、確認推奨が出ます。誤検知を黙らせたいときだけ `exclude_tags` へ。
+
+### image_shops.csv（Item Search の画像で優先するショップ）
+
+楽天 Item Search が返した最大10件のうち、`r.r10s.jp` が無いときに先に選ぶショップです。ビルドは読みません。次回の `collect` で使います。
+
+| 列 | 例 |
+|---|---|
+| `shop` | `higopet` |
+
+値は楽天URLのショップIDです（`https://www.rakuten.co.jp/higopet/` の `higopet`）。上の行ほど優先です。行を足すだけで増やせます。ファイルが空、または無いときは、この優先なしで10件の中から画像を選びます。
 
 ### aliases.csv（検索専用の読み・別名）
 
@@ -367,7 +426,7 @@ npm run check:links
 ## 6. 価格とショップリンク
 
 - 価格列は画面に出していません。残しておいて構いませんが、半角数字のみ（カンマ禁止）。不明なら `0` または `#`。
-- `amz` / `rak` / `yah` が `#` のとき、画面は「ブランド名＋商品名」で各モールの検索ページへ飛ばします。JAN では検索しません。
+- `amz` / `rak` / `yah` が `#` のとき、画面はその場で検索キーワードを組み立てて各モールへ飛ばします。JAN では検索しません。商品名の括弧内（例: `（おなかの健康を維持したい犬用）` と半角の `(...)`）は外します。残った商品名がブランド名で始まっていればブランドは重ねず、そうでなければ「ブランド名＋商品名」です。
 - ボタン文言は「Amazonで検索」「楽天市場で検索」「Yahoo!ショッピングで検索」です。
 - **アフィリエイト ID は空が正しい状態です。** `main.js` の `AFFILIATE_CONFIG` は空文字のままにしてください。公開前に「ID が入っているか」を確認する必要はありません。
 
@@ -379,10 +438,11 @@ npm run check:links
 
 | キー | 使うとき |
 |---|---|
-| `RAKUTEN_APP_ID` | JAN 収集（必須） |
-| `RAKUTEN_ACCESS_KEY` | JAN 収集（必須） |
-| `YAHOO_CLIENT_ID` | 楽天が失敗したときの画像・商品フォールバック |
-| `GEMINI_API_KEY` | 説明文の自動生成（`collect:all` と `desc:helper`）。Google AI Studio で発行 |
+| `RAKUTEN_APP_ID` | JAN 収集と商品名収集（必須） |
+| `RAKUTEN_ACCESS_KEY` | JAN 収集と商品名収集（必須） |
+| `YAHOO_CLIENT_ID` | 楽天が失敗したとき、または商品名収集でカタログ画像が空のときのフォールバック |
+| `GEMINI_API_KEY` | 説明文の自動生成（`collect:all`、`collect:names`、`desc:helper`）。Google AI Studio で発行 |
+| `TAVILY_API_KEY` | 楽天に説明が無い商品の公式ページ検索（`collect:all` と `collect:names`）。[Tavily](https://www.tavily.com/) の無料 Researcher プランで発行。基本検索だけを使い、本文の抽出機能は使わない |
 | `FORMSPREE_FORM_ID` | 利用規約モーダルの問い合わせフォーム。`https://formspree.io/f/` の後ろのID。宛先メールは Formspree 側に置く |
 
 問い合わせ文面そのものは `index.html` のモーダル内です。提携状況や免責を変えるときはそこを直接編集します。
@@ -406,11 +466,12 @@ npm run check:links
 - 本文に怪しい URL があっても、自分から開かなければ PC は感染しない。必要なら公式サイトから入り直す。
 - ボット対策として、画面に見えない `_gotcha`（ハニーポット）がある。機械が埋めると送信しない。
 
-AI に商品 CSV を手で作らせるときは、`docs/AI_INSTRUCTIONS.md` をプロンプトとして渡してください。日常の増やす作業はルートA（JAN 収集）の方が確実です。
+AI に商品 CSV を手で作らせるときは、`docs/AI_INSTRUCTIONS.md` をプロンプトとして渡してください。日常の増やす作業は、JAN があるときはルートA、ブランドと商品名だけのときはルートA2です。
 
 補助ツール:
 
 - `npm run desc:helper` … 既存商品の説明文だけを作り直す。手順は §2「説明文だけを取り直す」（ブックマークレットあり）
+- `npm run collect:names` … ブランドと商品名から収集し、確認ページで5列を直して CSV に戻す。手順は §2 ルートA2
 
 ---
 
@@ -491,7 +552,8 @@ git push
 | `未登録タグ 'xxx'` | `tags.csv` に無い `key` を商品に書いている。追加するか tags 列を直す |
 | `列が足りません` | 16列そろっているか。広告 HTML の貼りすぎで列が崩れていないか |
 | `JANコード '…' が重複しています` | 同じ13桁が2行ある |
-| `商品名 '…' が重複しています` | 同じブランド＋同じ名前。別名にするか行を削除 |
+| `商品名 '…' が重複しています` | 同じブランド＋同じ名前で、JANも同じか片方がない。別名にするか行を削除 |
+| `商品名 '…' は行 … と同じです`（警告） | 容量違いなどで名前が同じ。JANが違うのでビルドは通る |
 | `JANコードが標準的な13桁ではありません`（警告） | ビルドは通るが画像キャッシュ名に使えない |
 | `価格 amz_p は半角数字のみ` | カンマや「円」を消す |
 | `切れがあります`（`npm run check:links`） | `img` なら URL の貼り直しか `images/{JAN}.jpg`。`a8` なら公式ページを目視。全件 `collect:all` すると説明文も戻る |
@@ -546,7 +608,7 @@ Python ライブラリの入れ方の選択肢:
 
 `data/pet925_master.ods` は商品表だけです。シート名は `products`。マクロは同じフォルダへ `products.csv` だけを書き出します。
 
-`tags.csv`、`categories.csv`、`rules.csv`、`comments.csv`、`popular_searches.csv`、`aliases.csv`、`keyword_chips.csv` は ODS に入れていません。CSV を直接編集してください。マクロはこれらを上書きしません。
+`tags.csv`、`categories.csv`、`rules.csv`、`comments.csv`、`popular_searches.csv`、`aliases.csv`、`keyword_chips.csv`、`image_shops.csv` は ODS に入れていません。CSV を直接編集してください。マクロはこれらを上書きしません。
 
 ### マクロの用途
 

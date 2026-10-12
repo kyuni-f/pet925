@@ -1,4 +1,4 @@
-const siteVersion = '20261008192356';
+const siteVersion = '20261012170857';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -203,6 +203,23 @@ const keyword_chips = [
     },
     {
         "keyword": "玄米"
+    }
+];
+const image_shops = [
+    {
+        "shop": "higopet"
+    },
+    {
+        "shop": "mapet"
+    },
+    {
+        "shop": "chanet"
+    },
+    {
+        "shop": "peaceone"
+    },
+    {
+        "shop": "auc-sakurasow"
     }
 ];
 const comments = [

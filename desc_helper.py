@@ -16,6 +16,7 @@ import os
 import re
 import socket
 import sys
+import unicodedata
 import webbrowser
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +33,7 @@ PRODUCT_CSV = os.path.join(BASE_DIR, "data", "products.csv")
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 FACT_CHAR_LIMIT = 1800
-FETCH_BYTE_LIMIT = 200_000
+FETCH_BYTE_LIMIT = 500_000
 GEMINI_MODEL = "gemini-2.5-flash"
 
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
@@ -108,13 +109,17 @@ class _VisibleText(HTMLParser):
 
 
 def html_to_facts(raw_html, limit=FACT_CHAR_LIMIT):
+    # script の中の < をタグと誤認すると、その後の商品説明まで読み飛ばす。
+    raw_html = re.sub(r"(?is)<(script|style|noscript)\b[^>]*>.*?</\1>", " ", raw_html or "")
     parser = _VisibleText()
     try:
         parser.feed(raw_html)
     except Exception:
         text = re.sub(r"<[^>]+>", " ", raw_html)
-        return re.sub(r"\s+", " ", text).strip()[:limit]
+        text = unicodedata.normalize("NFC", re.sub(r"\s+", " ", text).strip())
+        return text[:limit]
     text = re.sub(r"\s+", " ", "".join(parser.parts)).strip()
+    text = unicodedata.normalize("NFC", text)
     return text[:limit]
 
 
@@ -149,7 +154,7 @@ def is_public_http_url(url):
     return _host_is_public(parsed.hostname, port)
 
 
-def fetch_url_facts(url):
+def fetch_url_facts(url, limit=FACT_CHAR_LIMIT):
     current = url.strip()
     for _ in range(3):
         if not is_public_http_url(current):
@@ -177,7 +182,7 @@ def fetch_url_facts(url):
                 break
             chunks.append(chunk)
         raw = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-        return html_to_facts(raw)
+        return html_to_facts(raw, limit=limit)
     raise ValueError("リダイレクトが多すぎます。")
 
 

@@ -10,15 +10,20 @@ JANコードリストから全自動で products.csv 行を生成する統合ス
   1. Product Search API v2 → 商品名・画像・メーカー名・説明文・価格を一発取得
   2. 名前は取れたが画像が無い場合、画像だけ Item Search → 兄弟SKU → Yahoo の順で補完
   3. 取得できなければ Item Search API にフォールバック（商品名ごと）
-  4. GEMINI_API_KEY があれば、説明文とタグ候補（tags.csvの許可リストから選択）をAIに1回でまとめて依頼
-     （--img-only ではスキップ）。AI呼び出しが無い/失敗した場合は rules.csv ベースの判定にフォールバック
-     （説明文は空のまま）
-  5. products.csv に追記
+  4. 楽天の商品説明が無く、a8 も未設定なら、Tavily の基本検索で公式ページ候補を開く
+     （TAVILY_API_KEY があるときだけ。JANは検索語に入れない。--img-only ではスキップ）
+  5. 公式ページの商品名を使い、容量は商品名から外して size 列へ入れる（size が空のときだけ）
+  6. GEMINI_API_KEY があれば、そのページの表示行と説明の1段落だけを渡して説明文を1回書く
+     （--img-only ではスキップ）。失敗した行の既存の説明文は残す
+  7. タグはプログラムが、表示行と、説明文のうちページにもある語から決める
+  8. 食い違い・失敗は collect_review.txt に出す
+  9. products.csv に追記
 
   --img-only: 既存行の img 列だけ更新する。名前・説明・タグは触らない。
 
 注意:
   GEMINI_API_KEY が .env に設定されている場合、説明文とタグの自動生成が有効になります。
+  TAVILY_API_KEY があれば、楽天に説明が無い商品の公式ページ検索も有効になります。
   設定がない場合でも、楽天APIから取得できる情報だけで products.csv は完成します（タグはrules.csvベース）。
 """
 
@@ -33,7 +38,9 @@ import random
 import requests
 from difflib import SequenceMatcher
 from io import StringIO
+from urllib.parse import urlparse
 
+from desc_helper import fetch_url_facts
 from pet_utils import (
     normalize_text,
     normalize_jan,
@@ -52,11 +59,13 @@ DATA_DIR = 'data'
 PRODUCT_CSV = os.path.join(DATA_DIR, 'products.csv')
 TAG_CSV = os.path.join(DATA_DIR, 'tags.csv')
 RULE_CSV = os.path.join(DATA_DIR, 'rules.csv')
+IMAGE_SHOP_CSV = os.path.join(DATA_DIR, 'image_shops.csv')
 
 FIELD_NAMES = ['name', 'brand', 'tags', 'desc', 'size', 'jan', 'img', 'amz', 'rak', 'yah', 'a8', 'label', 'promo', 'amz_p', 'rak_p', 'yah_p']
 
 # 既存JANが見つかった場合でも、この項目だけは自動取得結果で上書き更新する
-# （amz/yah/a8/label/promo/size/amz_p/yah_p などの手動編集項目は既存値を保持する）
+# （amz/yah/label/promo/size/amz_p/yah_p などの手動編集項目は既存値を保持する）
+# a8 は merge_into_existing で、未設定のときだけ公式URLを入れる
 AUTO_UPDATE_FIELDS = ['name', 'brand', 'tags', 'desc', 'img', 'rak', 'rak_p']
 
 WEIGHT_RE = re.compile(r'\d+(?:\.\d+)?\s*(?:kg|g)', re.I)
@@ -81,6 +90,30 @@ RAKUTEN_APP_ID = get_env_value("RAKUTEN_APP_ID")
 RAKUTEN_ACCESS_KEY = get_env_value("RAKUTEN_ACCESS_KEY")
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
+TAVILY_API_KEY = get_env_value("TAVILY_API_KEY")
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+OFFICIAL_PAGE_LIMIT = 2
+OFFICIAL_TEXT_LIMIT = 2400
+PAGE_TEXT_LIMIT = 12000
+# モール・SNS・百科。公式判定から外すだけで、メーカーのドメインは先に登録しない。
+MALL_HOST_SUFFIXES = (
+    "rakuten.co.jp",
+    "amazon.co.jp",
+    "amazon.com",
+    "amazon.jp",
+    "yahoo.co.jp",
+    "mercari.com",
+    "kakaku.com",
+    "wowma.jp",
+    "qoo10.jp",
+    "instagram.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+    "youtube.com",
+    "google.com",
+    "wikipedia.org",
+)
 
 # ─────────────────────────────────────────────
 # マスターCSV読み込み（normalize_text / normalize_jan は pet_utils.py で共有）
@@ -120,7 +153,13 @@ def load_tag_catalog_text():
         key = (row.get('key') or '').strip()
         name = (row.get('name') or '').strip()
         if key:
-            lines.append(f"{normalize_text(key)}:{name}")
+            key_norm = normalize_text(key)
+            # 表示名の「子犬・子猫」「成犬・成猫」は、犬と猫の両方という意味ではない。
+            if key_norm == "puppy":
+                name = "子犬または子猫。本文が犬なら子犬、猫なら子猫。両方には付けない"
+            elif key_norm == "adult":
+                name = "成犬または成猫。本文が犬なら成犬、猫なら成猫。両方には付けない"
+            lines.append(f"{key_norm}:{name}")
     return "\n".join(lines)
 
 def clean_image_url(url):
@@ -136,6 +175,26 @@ def is_catalog_image(url):
     return bool(url) and 'r.r10s.jp' in url
 
 
+def load_preferred_image_shop_scores():
+    """
+    image_shops.csv の行順を、Item Search で r.r10s.jp の次に選ぶ優先にする。
+    1行目が90点、次が89点。ファイルが無い・空なら加点しない。
+    """
+    scores = {}
+    index = 0
+    for row in load_dict_rows(IMAGE_SHOP_CSV):
+        shop = (row.get('shop') or '').strip().lower()
+        if not shop or shop in scores:
+            continue
+        # サムネイル(40)より上。50件を超える分は41点で同点。
+        scores[shop] = max(41, 90 - index)
+        index += 1
+    return scores
+
+
+PREFERRED_IMAGE_SHOP_SCORE = load_preferred_image_shop_scores()
+
+
 def score_image_url(url):
     if not url or not str(url).startswith('http'):
         return -1
@@ -147,6 +206,30 @@ def score_image_url(url):
     if 'yimg.jp' in lower:
         return 20
     return 10
+
+
+def item_shop_code(item):
+    """出品のショップID。Item Search の shopCode を優先する。"""
+    if not isinstance(item, dict):
+        return ""
+    code = item.get("shopCode") or item.get("shopcode") or ""
+    if isinstance(code, str) and code.strip():
+        return code.strip().lower()
+    item_code = item.get("itemCode") or item.get("itemcode") or ""
+    if isinstance(item_code, str) and ":" in item_code:
+        return item_code.split(":", 1)[0].strip().lower()
+    return ""
+
+
+def score_item_image(item, url):
+    """r.r10s.jp が最優先。無ければ指定ショップ、それ以外は URL の点数。"""
+    score = score_image_url(url)
+    if score >= 100:
+        return score
+    shop_score = PREFERRED_IMAGE_SHOP_SCORE.get(item_shop_code(item))
+    if shop_score is None:
+        return score
+    return shop_score
 
 
 def pick_better_image(old, new):
@@ -357,7 +440,7 @@ def fetch_product_search_v2(jan):
 def fetch_item_search(jan):
     """
     楽天Item Search API。Product Search API で取得できなかった場合のフォールバック。
-    画像ありの出品を最大10件見て、r.r10s.jp を優先する。
+    画像ありの出品を最大10件見て、r.r10s.jp、指定ショップ、その他の順に選ぶ。
     戻り値: {"name": ..., "image": ..., "url": ...} または None
     """
     if not RAKUTEN_APP_ID or not RAKUTEN_ACCESS_KEY or not jan or jan == '#':
@@ -388,8 +471,8 @@ def fetch_item_search(jan):
                 images = extract_item_images(item)
                 if not images:
                     continue
-                img_url = max(images, key=score_image_url)
-                score = score_image_url(img_url)
+                img_url = max(images, key=lambda image: score_item_image(item, image))
+                score = score_item_image(item, img_url)
                 if score > best_score:
                     best_score = score
                     best = {
@@ -489,145 +572,559 @@ def fetch_yahoo_shopping(jan):
     return None
 
 # ─────────────────────────────────────────────
-# Gemini API で説明文とタグ候補をまとめて自動生成
+# 公式ページ候補（Tavily は検索だけ。本文は Python が開く）
 # ─────────────────────────────────────────────
-def generate_description_and_tags_via_gemini(product_name, maker_name, raw_description, jan, tag_catalog_text):
+def _host_of(url):
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def is_mall_url(url):
+    """モール・SNS・百科は公式候補にしない。"""
+    host = _host_of(url)
+    if not host:
+        return True
+    return any(host == suffix or host.endswith("." + suffix) for suffix in MALL_HOST_SUFFIXES)
+
+
+def official_search_query(product_name):
+    """容量と宣伝括弧を外した商品名に「公式」を足す。JANは検索に使わない。"""
+    name = SHOP_JUNK_RE.sub(" ", product_name or "")
+    name = WEIGHT_RE.sub(" ", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    if not name:
+        return ""
+    return f"{name} 公式"
+
+
+def _http_url(value):
+    url = (value or "").strip()
+    if url.startswith("http://") or url.startswith("https://"):
+        return url
+    return ""
+
+
+def fetch_page_excerpt(url, product_name=""):
+    """商品名のあとの説明段落を返す。画面先頭のメニューは渡さない。"""
+    try:
+        text = fetch_url_facts(url, limit=PAGE_TEXT_LIMIT)
+    except Exception as e:
+        print(f"  ⚠️ ページを開けませんでした: {e}")
+        return ""
+    return focus_product_excerpt(text, product_name)
+
+
+def focus_product_excerpt(text, product_name=""):
+    """商品説明の段落から、関連商品が始まる手前までを抜き出す。"""
+    body = (text or "").strip()
+    if not body:
+        return ""
+    name = re.sub(r"\s+", " ", official_search_query(product_name).replace("公式", "")).strip()
+    start = _excerpt_start(body, name)
+    end = len(body)
+    for marker in ("関連商品", "この商品を見た人", "最近チェックした商品", "販売元", "現在の体重"):
+        idx = body.find(marker, start + 1)
+        if idx != -1:
+            end = min(end, idx)
+    # スラッシュの直前にある「オリジン」「アカナ」も残す。
+    return body[max(0, start - 8):min(end, start + OFFICIAL_TEXT_LIMIT)].strip()
+
+
+def _product_tokens(name):
+    """商品名から、ページ上の商品見出しを探す語を取り出す。"""
+    stop = {"アカナ", "オリジン", "acana", "orijen", "pet", "フード", "レシピ"}
+    folded = (name or "").replace("＆", "&")
+    tokens = []
+    for part in re.split(r"[\s・/&]+", folded):
+        part = part.strip()
+        if len(part) < 2 or part.casefold() in stop:
+            continue
+        tokens.append(part)
+    return tokens
+
+
+def _excerpt_start(body, name):
+    folded = body.replace("＆", "&")
+    tokens = _product_tokens(name)
+    for marker in (" / ドッグフード", " / キャットフード"):
+        pos = 0
+        while True:
+            idx = folded.find(marker, pos)
+            if idx == -1:
+                break
+            window = folded[idx:idx + 90]
+            if any(token in window for token in tokens):
+                return idx
+            pos = idx + len(marker)
+    folded_name = (name or "").replace("＆", "&")
+    hits = []
+    if len(folded_name) >= 2:
+        pos = 0
+        while True:
+            idx = folded.find(folded_name, pos)
+            if idx == -1:
+                break
+            hits.append(idx)
+            pos = idx + max(len(folded_name), 1)
+    anchor = None
+    for idx in hits:
+        window = folded[idx:idx + 900]
+        if any(hint in window for hint in ("原材料", "穀類", "穀物", "主原料", "新鮮")):
+            anchor = idx
+            break
+    if anchor is None and hits:
+        anchor = hits[0]
+    if anchor is None:
+        for needle in ("穀類不使用", "穀物不使用", "原材料"):
+            idx = body.find(needle)
+            if idx != -1:
+                return max(0, idx - 80)
+        return 0
+    for marker in (" / ドッグフード", " / キャットフード"):
+        pos = body.rfind(marker, 0, anchor)
+        if pos != -1 and anchor - pos < 500:
+            return pos
+    return max(0, anchor - 280)
+
+
+def align_species_tags(tags, source_text):
     """
-    Gemini API を1回だけ呼び、「60字程度の説明文」と「タグ候補（tags.csvの許可リストから選択）」を
-    同時にJSON形式で生成する。
-    以前は説明文生成(このAPI呼び出し)とタグ判定(rules.csvの完全一致)を別処理にしていたが、
-    ①API呼び出しが2回に増えてレート制限に近づく ②rules.csvの完全一致はメーカー名表記の揺れに弱い、
-    という理由から1回のAI呼び出しに統合した。
-    公式サイト検索やURL決定は行わない。楽天APIの元ネタが無い/不足している場合は説明文を空にし、
-    要確認として返す（失敗時は呼び出し元でルールベースにフォールバックする）。
-    戻り値: {"description": "...", "tags": [...], "needs_review": bool, "review_reason": "..."} または None
+    本文に猫と無いのに cat は残さない。犬も同じ。
+    片方だけ書いてあるときは、その動物タグが落ちていれば足す。
     """
-    if not GEMINI_API_KEY:
-        return None
+    text = source_text or ""
+    has_dog = any(word in text for word in ("犬", "ドッグ", "わんこ", "子犬"))
+    has_cat = any(word in text for word in ("猫", "キャット", "ねこ", "子猫"))
+    kept = list(tags)
+    if has_dog and not has_cat:
+        kept = [tag for tag in kept if tag != "cat"]
+        if "dog" not in kept:
+            kept.append("dog")
+    elif has_cat and not has_dog:
+        kept = [tag for tag in kept if tag != "dog"]
+        if "cat" not in kept:
+            kept.append("cat")
+    elif not has_dog and not has_cat:
+        kept = [tag for tag in kept if tag not in ("dog", "cat")]
+    return kept
+
+
+def search_tavily(query):
+    """基本検索1回。本文抽出は使わない（クレジットを1回分に保つ）。"""
+    if not TAVILY_API_KEY or not query:
+        return []
+    print(f"  🔎 Tavilyで検索: {query}")
+    try:
+        resp = requests.post(
+            TAVILY_SEARCH_URL,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {TAVILY_API_KEY}",
+            },
+            json={
+                "query": query,
+                "search_depth": "basic",
+                "topic": "general",
+                "max_results": 5,
+                "include_answer": False,
+                "include_raw_content": False,
+            },
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            print(f"  ⚠️ Tavily API エラー {resp.status_code}")
+            return []
+        results = resp.json().get("results") or []
+    except Exception as e:
+        print(f"  ⚠️ Tavily API エラー: {e}")
+        return []
+    pages = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        url = _http_url(item.get("url"))
+        if not url or is_mall_url(url):
+            continue
+        pages.append({"url": url, "title": (item.get("title") or "").strip()})
+    return pages
+
+
+def gather_official_pages(product_name, existing_a8):
+    """
+    楽天の説明が無いときだけ呼ぶ。
+    a8 が既にあればそのページだけ開く（検索はしない）。
+    無ければ Tavily で候補を探し、モールを除いて最大2ページ開く。
+    """
+    known = _http_url(existing_a8)
+    if known:
+        text = fetch_page_excerpt(known, product_name)
+        if not text:
+            return []
+        print("  📄 設定済みの公式URLを説明の根拠にします")
+        return [{"url": known, "title": "", "text": text}]
+    if not TAVILY_API_KEY:
+        return []
+    opened = []
+    for cand in search_tavily(official_search_query(product_name)):
+        if len(opened) >= OFFICIAL_PAGE_LIMIT:
+            break
+        text = fetch_page_excerpt(cand["url"], product_name)
+        if not text:
+            continue
+        opened.append({"url": cand["url"], "title": cand["title"], "text": text})
+        print(f"    候補: {cand['url'][:70]}")
+    if not opened:
+        print("  ⚠️ 公式ページの候補を開けませんでした")
+    return opened
+
+
+# ─────────────────────────────────────────────
+# 公式ページの事実から、商品名・説明文・タグを決める
+# ─────────────────────────────────────────────
+TAG_ORDER = [
+    "dog", "cat", "puppy", "adult", "senior", "all_ages",
+    "tear", "diet", "kidney", "urinary", "skin", "joint", "tooth",
+    "appetite", "gf", "digestive", "lamb",
+]
+REVIEW_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "collect_review.txt")
+
+
+def split_page_facts(excerpt):
+    """表示行（対象・年齢・穀類）と、商品説明の最初の段落を分ける。"""
+    text = excerpt or ""
+    cut = text.find("通常価格")
+    badges = text[:cut].strip() if cut > 10 else text[:220].strip()
+    brand_at = re.search(r"(オリジン|アカナ)\s*/", badges)
+    if brand_at:
+        badges = badges[brand_at.start():].strip()
+    paragraph = ""
+    start = text.find("「")
+    if start == -1:
+        mark = text.find("更新 ")
+        start = mark + 3 if mark != -1 else -1
+    if start != -1:
+        paragraph = text[start:]
+        for end in ("詳細を表示する", "特長", "LINEで送る"):
+            end_at = paragraph.find(end)
+            if end_at > 40:
+                paragraph = paragraph[:end_at]
+                break
+        paragraph = paragraph.strip()
+    return badges, paragraph
+
+
+def official_display_name(excerpt, shop_name):
+    """公式ページの見出しを商品名にする。容量は付けない。"""
+    match = re.search(
+        r"(オリジン|アカナ)\s*/\s*(?:ドッグフード|キャットフード)\s+(\S+)",
+        excerpt or "",
+    )
+    if match:
+        name = f"{match.group(1)} {match.group(2)}"
+    else:
+        name = SHOP_JUNK_RE.sub(" ", shop_name or "")
+        name = re.sub(r"犬・ドッグ|猫・キャット", " ", name)
+    name = WEIGHT_RE.sub(" ", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def extract_weight(name):
+    match = WEIGHT_RE.search(name or "")
+    if not match:
+        return ""
+    return re.sub(r"\s+", "", match.group(0))
+
+
+def choose_official_page(pages, product_name):
+    """候補のうち、メーカーの商品ページらしいものを1つ選ぶ。通販店は外す。"""
+    tokens = _product_tokens(product_name)
+    best = None
+    best_score = 0
+    for page in pages:
+        title = page.get("title") or ""
+        url = page.get("url") or ""
+        excerpt = page.get("text") or ""
+        blob = (title + " " + excerpt[:500]).replace("＆", "&")
+        if tokens and not any(token in blob for token in tokens):
+            continue
+        score = 0
+        if "【公式】" in title or "【公式】" in excerpt[:160]:
+            score += 2
+        if "/products/" in url:
+            score += 2
+        if "公式通販" in title:
+            score -= 3
+        if score > best_score:
+            best_score = score
+            best = page
+    if best_score >= 2:
+        return best
+    return None
+
+
+def _has_any(text, words):
+    return any(word in (text or "") for word in words)
+
+
+def _paragraph_ages(paragraph):
+    text = (paragraph or "").replace("成犬時", "").replace("成猫時", "")
+    ages = []
+    if _has_any(text, ("全年齢", "全齢")):
+        ages.append("all_ages")
+    if _has_any(text, ("子犬", "子猫")):
+        ages.append("puppy")
+    if _has_any(text, ("成犬", "成猫")):
+        ages.append("adult")
+    if "シニア" in text:
+        ages.append("senior")
+    return ages
+
+
+def assign_tags_from_facts(badges, paragraph, description, allowed_tags):
+    """
+    動物と年齢は公式ページの表示行から決める。
+    お悩みタグは、説明文とページの両方にある語だけ付ける。
+    食い違う年齢・動物は付けず、確認事項として返す。
+    """
+    notes = []
+    badges = badges or ""
+    paragraph = paragraph or ""
+    description = description or ""
+    page = f"{badges} {paragraph}"
+    has_dog = "ドッグフード" in badges or _has_any(badges, ("子犬", "成犬", "シニア犬", "全犬種"))
+    has_cat = "キャットフード" in badges or _has_any(badges, ("子猫", "成猫", "シニア猫", "全猫種"))
+    ages = []
+    if _has_any(badges, ("全年齢", "全齢")):
+        ages.append("all_ages")
+    if _has_any(badges, ("子犬", "子猫", "パピー")):
+        ages.append("puppy")
+    if _has_any(badges, ("成犬", "成猫")):
+        ages.append("adult")
+    if "シニア" in badges:
+        ages.append("senior")
+    para_ages = _paragraph_ages(paragraph)
+    if len(set(ages)) > 1 or (ages and para_ages and set(ages) != set(para_ages)):
+        notes.append("年齢の表示が食い違うため、年齢タグは付けていません")
+        ages = []
+    elif not ages and len(set(para_ages)) == 1:
+        ages = para_ages
+    elif not ages and len(set(para_ages)) > 1:
+        notes.append("年齢の表示が食い違うため、年齢タグは付けていません")
+    if has_dog and has_cat:
+        notes.append("犬と猫の両方の表示があるため、動物タグは付けていません")
+        has_dog = False
+        has_cat = False
+    found = []
+    if has_dog:
+        found.append("dog")
+    if has_cat:
+        found.append("cat")
+    found.extend(ages)
+
+    def add_cond(tag, badge_words, shared_words):
+        if _has_any(badges, badge_words):
+            found.append(tag)
+        elif description and _has_any(description, shared_words) and _has_any(page, shared_words):
+            found.append(tag)
+
+    add_cond("gf", ("穀類不使用", "穀物不使用", "グレインフリー"), ("穀類不使用", "穀物不使用", "グレインフリー"))
+    add_cond("diet", ("ダイエット", "肥満", "減量", "体重管理"), ("肥満", "減量", "ダイエット", "体重管理"))
+    add_cond("lamb", ("ラム", "子羊"), ("ラム", "子羊"))
+    add_cond("skin", ("皮膚", "被毛"), ("皮膚", "被毛"))
+    add_cond("digestive", ("消化", "お腹", "胃腸"), ("消化", "お腹", "胃腸", "食物アレルギー"))
+    add_cond("appetite", ("食いつき", "偏食"), ("食いつき", "偏食"))
+    add_cond("tear", ("涙やけ",), ("涙やけ",))
+    add_cond("kidney", ("腎臓",), ("腎臓",))
+    add_cond("urinary", ("尿路", "尿石"), ("尿路", "尿石"))
+    add_cond("joint", ("関節",), ("関節",))
+    add_cond("tooth", ("歯垢", "歯石", "デンタル"), ("歯垢", "歯石", "デンタル"))
+    ordered = []
+    for key in TAG_ORDER:
+        if key in found and key in allowed_tags and key not in ordered:
+            ordered.append(key)
+    return ordered, notes
+
+
+def generate_description_via_gemini(product_name, maker_name, facts, jan):
+    """
+    公式ページから抜いた事実だけを渡し、説明文を1回書く。
+    戻り値は (説明文または空文字, 理由)。通信失敗のときは (None, 理由)。
+    429 と 503 のときだけ、間を置いて同じ内容を送り直す。
+    """
+    if not GEMINI_API_KEY or not (facts or "").strip():
+        return None, "Geminiまたは事実がありません"
 
     model_name = "gemini-2.5-flash"
     api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-
-    # 元ネタがある場合だけ説明文の事実確認に使う。無い場合はモデルの知識や推測で補わせない。
-    source_available = bool((raw_description or "").strip())
-    source_text = (
-        f"\n【楽天APIから取得した商品説明の元ネタ】\n{raw_description[:500]}"
-        if source_available
-        else "\n【楽天APIから取得した商品説明の元ネタ】\nなし"
-    )
-
     prompt = f"""あなたはペットフード比較サイトのデータ作成アシスタントです。
-以下の商品について、(1)特徴・おすすめポイントの説明文 と (2)当てはまるタグ を判定してください。
+次の事実だけを使って、50〜70字の説明文を1つ書いてください。
 
 【商品名】{product_name}
-【メーカー】{maker_name or "不明"}【JANコード】{jan}{source_text}
+【メーカー】{maker_name or "不明"}
+【JANコード】{jan}
+【事実】
+{facts[:900]}
 
-【説明文のルール】
-- 事実の根拠にしてよいのは、商品名・メーカー名・上記の「商品説明の元ネタ」に明記された内容だけ
-- 学習済みの知識、JANコードからの推測、一般的なブランド傾向で、原材料・効果・特徴を補わない
-- 元ネタが無い、または安全に50〜70字を書けるだけの事実が無い場合は、descriptionを空文字にし、needs_reviewをtrueにする
-- 外部検索や公式サイトURLの推測は行わない。公式URLはCursorで別途確認する
-- 商品の特徴を具体的に（例：主原料、対応年齢、健康ケア）
-- 「どんな悩みを持つ犬・猫におすすめか」というユーザー視点を含める
-- 60文字程度（50〜70字）に収める
-- 確認できない効果、宣伝文句、誇張表現は書かない
-- 「穀物不使用」「涙やけ」などの日本語を読み物として含めてよい。ただしそれはタグ判定の根拠にしない
+【ルール】
+- 学習済みの知識やブランドの傾向で、原材料・効果・対象を補わない
+- 事実に無い効果、宣伝、誇張は書かない
+- 産地、First Class、高品質、毎日の食事、圧倒的な肉量、膀胱炎、腎臓病、健康寿命は書かない
+- 公式の言い回しは写さず、原料と誰向けかを自分の文で書く
+- 例: 放し飼いの鶏と七面鳥、天然魚、平飼い卵を使用。穀物不使用で、成長期の子犬に新鮮な動物性たんぱく質を届けます。
 
-【タグのルール】
-- 下記の「タグ一覧」に載っているキーだけを使うこと。一覧に無いタグは絶対に作らないこと
-- 判定材料は商品名・メーカー名・楽天APIの商品説明の元ネタだけ。これから書く短い説明文の単語からは付けないこと
-- 明記されていないお悩みタグ（cond）は推測で付けないこと
-- 動物種（dog/cat。両方向けなら両方）と、年齢（all_ages/puppy/adult/senior のいずれか1つ）は必ず含めること
-
-【タグ一覧（key:日本語名）】
-{tag_catalog_text}
-
-【出力形式】
-説明や前置き、Markdownのコードブロック記号（```）は一切付けず、次のJSON形式のみを1行で出力してください。
-{{"description": "説明文。根拠不足なら空文字", "tags": ["key1", "key2"], "needs_review": false, "review_reason": ""}}"""
+説明や前置き、Markdownのコードブロックは付けず、次のJSONだけを返してください。
+{{"description": "", "needs_review": false, "review_reason": ""}}"""
 
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
     headers = {"Content-Type": "application/json"}
 
-    try:
-        resp = requests.post(api_url, json=payload, headers=headers, timeout=30)
-        if resp.status_code == 200:
-            res_data = resp.json()
-            if "candidates" in res_data and len(res_data["candidates"]) > 0:
-                text = res_data["candidates"][0]["content"]["parts"][0]["text"]
-                cleaned = text.replace("```json", "").replace("```", "").strip()
-                # 応答の前後に余計な文章が付くことがあるので、最初の { から最後の } までを抜き出す
-                start = cleaned.find('{')
-                end = cleaned.rfind('}')
-                if start == -1 or end == -1 or end < start:
-                    print(f"  ⚠️ Gemini応答がJSON形式ではありません: {cleaned[:80]}...")
-                    return None
-                parsed = json.loads(cleaned[start:end + 1])
-
-                desc = str(parsed.get("description") or "").strip()
-                if len(desc) > 80:
-                    desc = desc[:77] + "..."
-
-                raw_tags = parsed.get("tags") or []
-                tags = [normalize_text(t) for t in raw_tags if isinstance(t, str) and t.strip()]
-                needs_review_raw = parsed.get("needs_review", False)
-                if isinstance(needs_review_raw, bool):
-                    needs_review = needs_review_raw
-                else:
-                    needs_review = str(needs_review_raw).strip().lower() in ("true", "1", "yes")
-                review_reason = str(parsed.get("review_reason") or "").strip()
-
-                # 元ネタ無しの商品は、モデルが説明文を返しても採用しない。
-                # 商品名だけでは具体的な原材料・効果を安全に検証できないため、必ず人の確認へ回す。
-                if not source_available:
-                    needs_review = True
-                    review_reason = review_reason or "楽天APIの商品説明が取得できず、説明文の事実確認ができません。"
-                if needs_review:
-                    desc = ""
-
-                return {
-                    "description": desc,
-                    "tags": tags,
-                    "needs_review": needs_review,
-                    "review_reason": review_reason,
-                }
-        else:
+    for attempt in range(3):
+        try:
+            resp = requests.post(api_url, json=payload, headers=headers, timeout=45)
+        except Exception as e:
+            print(f"  ⚠️ Gemini API エラー: {e}")
+            if attempt < 2:
+                print("  ⏳ 12秒待って説明文だけ送り直します")
+                time.sleep(12)
+                continue
+            return None, "Geminiへの通信に失敗しました"
+        if resp.status_code in (429, 500, 503) and attempt < 2:
             print(f"  ⚠️ Gemini API エラー {resp.status_code}")
-    except (json.JSONDecodeError, ValueError) as e:
-        print(f"  ⚠️ Gemini応答のJSON解析に失敗: {e}")
-    except Exception as e:
-        print(f"  ⚠️ Gemini API エラー: {e}")
-    return None
-
-
-def resolve_description_and_tags(product_name, maker_name, raw_description, jan, rules_map, allowed_tags, tag_catalog_text):
-    """
-    説明文とタグを決定する。GEMINI_API_KEYがあればAIに1回で両方頼み、
-    失敗した場合やキー未設定の場合は rules.csv ベースの判定にフォールバックする
-    （説明文が無くても products.csv は完成する、という既存の方針を維持）。
-    """
-    if GEMINI_API_KEY:
-        print(f"  🤖 Geminiで説明文とタグを生成中...")
-        ai_result = generate_description_and_tags_via_gemini(product_name, maker_name, raw_description, jan, tag_catalog_text)
-        time.sleep(2)  # Gemini API レート制限対策（呼び出し回数は以前と変わらず1回のまま）
-        if ai_result:
-            tags = sorted({t for t in ai_result["tags"] if t in allowed_tags})
-            if tags:
-                if ai_result.get("needs_review"):
-                    reason = ai_result.get("review_reason") or "説明文の根拠が不足しています。"
-                    print(f"    ⚠️ 説明文は要確認のため空欄にします: {reason}")
-                elif ai_result["description"]:
-                    print(f"    ✅ 説明文生成: {ai_result['description'][:40]}...")
-                print(f"    ✅ AIによるタグ判定: {' '.join(tags)}")
-                return ai_result["description"], tags
-            print(f"  ⚠️ Geminiのタグ候補が空/未登録タグのみだったため、ルールベース判定にフォールバックします")
+            print("  ⏳ 12秒待って説明文だけ送り直します")
+            time.sleep(12)
+            continue
+        if resp.status_code != 200:
+            print(f"  ⚠️ Gemini API エラー {resp.status_code}: {resp.text[:120]}")
+            return None, f"Gemini API エラー {resp.status_code}"
+        try:
+            res_data = resp.json()
+            text = res_data["candidates"][0]["content"]["parts"][0]["text"]
+            cleaned = text.replace("```json", "").replace("```", "").strip()
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start == -1 or end <= start:
+                print(f"  ⚠️ Gemini応答がJSON形式ではありません: {cleaned[:80]}...")
+                return None, "Geminiの応答がJSONではありません"
+            parsed = json.loads(cleaned[start:end + 1])
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as e:
+            print(f"  ⚠️ Gemini応答のJSON解析に失敗: {e}")
+            return None, "Geminiの応答を読めませんでした"
+        time.sleep(2)
+        desc = str(parsed.get("description") or "").strip()
+        reason = str(parsed.get("review_reason") or "").strip()
+        needs_review_raw = parsed.get("needs_review", False)
+        if isinstance(needs_review_raw, bool):
+            needs_review = needs_review_raw
         else:
-            print(f"  ⚠️ Gemini呼び出しに失敗したため、ルールベース判定にフォールバックします")
+            needs_review = str(needs_review_raw).strip().lower() in ("true", "1", "yes")
+        if needs_review:
+            return "", reason or "説明文の根拠が不足しています"
+        return desc, ""
+    return None, "Geminiが混み合っているため説明文を取れませんでした"
 
-    # フォールバック: rules.csv + 正規表現ベースの判定（説明文は生成できないので空のまま）
-    tags = auto_assign_tags(product_name, maker_name, rules_map, allowed_tags)
-    print(f"  🏷️ タグ（ルールベース）: {' '.join(tags)}")
-    return "", tags
+
+def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row):
+    """
+    楽天の商品名から公式ページを開き、正式な商品名と説明文とタグを決める。
+    説明文は Gemini が1回書く。タグは表示行と説明文からプログラムが決める。
+    Gemini が失敗したときは、既存の説明文を残す。
+    """
+    existing_row = existing_row or {}
+    notes = []
+    existing_a8 = existing_row.get("a8") or ""
+    existing_desc = (existing_row.get("desc") or "").strip()
+    if existing_desc == "#":
+        existing_desc = ""
+    pages = []
+    if not (raw_description or "").strip():
+        pages = gather_official_pages(shop_name, existing_a8)
+    page = None
+    official_url = ""
+    if _http_url(existing_a8) and pages:
+        page = pages[0]
+    elif pages:
+        page = choose_official_page(pages, shop_name)
+        if page:
+            official_url = page["url"]
+            print(f"    ✅ 公式URL: {official_url[:70]}")
+        else:
+            notes.append("公式の商品ページを特定できませんでした")
+    elif not (raw_description or "").strip():
+        notes.append("公式ページも楽天の説明もありません")
+
+    badges, paragraph = ("", "")
+    if page:
+        badges, paragraph = split_page_facts(page.get("text") or "")
+    elif (raw_description or "").strip():
+        paragraph = (raw_description or "").strip()[:500]
+        notes.append("公式ページが無いため、楽天の説明だけを根拠にします")
+
+    display_name = official_display_name(page.get("text") if page else "", shop_name) or shop_name
+    facts = " ".join(part for part in (badges, paragraph) if part).strip()
+    write_desc = False
+    description = ""
+    if facts and GEMINI_API_KEY:
+        print("  🤖 Geminiで説明文を生成中...")
+        generated, reason = generate_description_via_gemini(display_name, maker_name, facts, jan)
+        if generated:
+            description = generated
+            write_desc = True
+            print(f"    ✅ 説明文生成: {generated[:40]}...")
+            if not (50 <= len(generated) <= 70):
+                notes.append(f"説明文が{len(generated)}字です（目安は50〜70字）")
+        elif generated is None:
+            notes.append(reason or "Geminiが説明文を返せませんでした。既存の説明文を残します")
+        else:
+            notes.append((reason or "説明文の根拠が不足しています") + "。既存の説明文を残します")
+    elif not GEMINI_API_KEY:
+        notes.append("Geminiが未設定のため、説明文は既存のままです")
+
+    tag_desc = description if write_desc else existing_desc
+    write_tags = bool(badges or paragraph)
+    tags = ""
+    if write_tags:
+        tag_list, tag_notes = assign_tags_from_facts(badges, paragraph, tag_desc, allowed_tags)
+        notes.extend(tag_notes)
+        if tag_list:
+            tags = " ".join(tag_list)
+            print(f"    🏷️ タグ: {tags}")
+        else:
+            notes.append("タグを確定できませんでした。既存のタグを残します")
+            write_tags = False
+    return {
+        "name": display_name,
+        "desc": description,
+        "write_desc": write_desc,
+        "tags": tags,
+        "write_tags": write_tags,
+        "official_url": official_url,
+        "size": extract_weight(shop_name),
+        "notes": notes,
+    }
+
+
+def apply_product_copy(new_row, existing_row, copy):
+    """決めた商品名・説明文・タグを行へ入れる。失敗した説明文とタグは空のまま残し、マージで既存値を守る。"""
+    if copy["name"]:
+        new_row["name"] = copy["name"]
+    new_row["desc"] = copy["desc"] if copy["write_desc"] else ""
+    new_row["tags"] = copy["tags"] if copy["write_tags"] else ""
+    if copy["official_url"]:
+        new_row["a8"] = copy["official_url"]
+    weight = copy["size"]
+    target = existing_row if existing_row is not None else new_row
+    current = (target.get("size") or "").strip()
+    if weight and current in ("", "#"):
+        target["size"] = weight
+
+
+def record_review(reviews, jan, copy):
+    for note in copy["notes"]:
+        print(f"    ⚠️ 要確認: {note}")
+    if copy["notes"]:
+        reviews.append({"jan": jan, "name": copy["name"], "notes": list(copy["notes"])})
 
 # ─────────────────────────────────────────────
 # タグ自動判定
@@ -679,12 +1176,17 @@ def merge_into_existing(existing_row, new_data, fieldnames):
     """
     既存行に対して、AUTO_UPDATE_FIELDS の項目だけ新データで上書きする。
     新データの値が '#' や空文字の場合は既存値を維持する。
-    手動編集項目（amz/yah/a8/label/promo/size/amz_p/yah_p など）は変更しない。
+    手動編集項目（amz/yah/label/promo/size/amz_p/yah_p など）は変更しない。
+    a8 は空または # のときだけ、今回確定した公式URLで埋める。既にあるURLは残す。
     """
     for field in AUTO_UPDATE_FIELDS:
         new_val = new_data.get(field)
         if new_val is not None and new_val != '#' and str(new_val).strip() != '':
             existing_row[field] = new_val
+    new_a8 = _http_url(new_data.get("a8"))
+    old_a8 = (existing_row.get("a8") or "").strip()
+    if new_a8 and (not old_a8 or old_a8 == "#"):
+        existing_row["a8"] = new_a8
     # jan は変わらないはずだが念のため保持
     existing_row['jan'] = new_data.get('jan', existing_row.get('jan'))
     # fieldnames に存在しないキーが無いことを保証
@@ -768,14 +1270,17 @@ def main(jan_list_path, img_only=False):
 
     print(f"🔑 楽天API: 設定済み")
     if GEMINI_API_KEY:
-        print(f"🔑 Gemini API: 設定済み（説明文自動生成が有効）")
+        print(f"🔑 Gemini API: 設定済み（説明文だけ自動生成。タグはプログラムが判定）")
     else:
         print(f"⚠️ Gemini API: 未設定（説明文は自動生成されません。商品名のみで行きます）")
+    if TAVILY_API_KEY:
+        print(f"🔑 Tavily API: 設定済み（楽天に説明が無い商品の公式ページ検索）")
+    else:
+        print(f"⚠️ Tavily API: 未設定（公式ページは検索しません）")
 
     # 各種データ読み込み
     rules_map = load_rules_map()
     allowed_tags = load_allowed_tags()
-    tag_catalog_text = load_tag_catalog_text()
 
     print(f"\n📋 タグルール: {len(rules_map)}件")
     print(f"📋 許可タグ: {len(allowed_tags)}件")
@@ -860,6 +1365,7 @@ def main(jan_list_path, img_only=False):
     # ── 各JANを処理 ──
     collected = []
     updated = []
+    reviews = []
     success_count = 0
     update_jans_set = set(update_jans)
 
@@ -897,27 +1403,24 @@ def main(jan_list_path, img_only=False):
             image_url = resolve_better_image(jan, product_name, image_url, existing_rows)
             image_url = pick_better_image(old_img, image_url)
 
-            # Step 2+3: 説明文とタグをGeminiに1回でまとめて頼む（失敗時はルールベースにフォールバック）
-            description, tags = resolve_description_and_tags(
-                product_name, maker_name, raw_desc, jan, rules_map, allowed_tags, tag_catalog_text
+            existing = existing_row_index.get(jan) if is_update else None
+            copy = resolve_product_copy(
+                product_name, maker_name, raw_desc, jan, allowed_tags, existing,
             )
+            record_review(reviews, jan, copy)
 
-            # Step 4: ブランド名（APIのメーカー名をそのまま。空なら空欄）
+            # ブランド名（APIのメーカー名をそのまま。空なら空欄）
             brand_display = maker_name or ""
-
-            # Step 5: 価格
             price_str = str(catalog_price) if catalog_price and catalog_price > 0 else "0"
 
-            # Step 6: 結果を保存
             new_row = {f: '#' for f in fieldnames}
             new_row['jan'] = jan
             new_row['name'] = product_name
             new_row['brand'] = brand_display
-            new_row['tags'] = ' '.join(tags)
-            new_row['desc'] = description
             new_row['img'] = image_url or '#'
             new_row['rak'] = '#'  # 表示時に商品名で検索URLを生成させる
             new_row['rak_p'] = price_str
+            apply_product_copy(new_row, existing, copy)
 
             if is_update:
                 merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
@@ -942,20 +1445,18 @@ def main(jan_list_path, img_only=False):
             image_url = resolve_better_image(jan, product_name, image_url, existing_rows, try_item=False, try_yahoo=True)
             image_url = pick_better_image(old_img, image_url)
 
-            # 説明文とタグをGeminiに1回でまとめて頼む（元ネタなし。失敗時はルールベースにフォールバック）
-            description, tags = resolve_description_and_tags(
-                product_name, "", "", jan, rules_map, allowed_tags, tag_catalog_text
-            )
+            existing = existing_row_index.get(jan) if is_update else None
+            copy = resolve_product_copy(product_name, "", "", jan, allowed_tags, existing)
+            record_review(reviews, jan, copy)
 
             new_row = {f: '#' for f in fieldnames}
             new_row['jan'] = jan
             new_row['name'] = product_name
             new_row['brand'] = ''
-            new_row['tags'] = ' '.join(tags)
-            new_row['desc'] = description
             new_row['img'] = image_url or '#'
             new_row['rak'] = item_url or '#'  # 実商品URLがあれば使用、なければ表示時に商品名で生成
             new_row['rak_p'] = '0'
+            apply_product_copy(new_row, existing, copy)
 
             if is_update:
                 merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
@@ -979,19 +1480,18 @@ def main(jan_list_path, img_only=False):
             image_url = resolve_better_image(jan, product_name, image_url, existing_rows, try_item=False, try_yahoo=False)
             image_url = pick_better_image(old_img, image_url)
 
-            description, tags = resolve_description_and_tags(
-                product_name, "", "", jan, rules_map, allowed_tags, tag_catalog_text
-            )
+            existing = existing_row_index.get(jan) if is_update else None
+            copy = resolve_product_copy(product_name, "", "", jan, allowed_tags, existing)
+            record_review(reviews, jan, copy)
 
             new_row = {f: '#' for f in fieldnames}
             new_row['jan'] = jan
             new_row['name'] = product_name
             new_row['brand'] = ''
-            new_row['tags'] = ' '.join(tags)
-            new_row['desc'] = description
             new_row['img'] = image_url or '#'
             new_row['yah'] = '#'  # 表示時に商品名で検索URLを生成させる
             new_row['rak_p'] = '0'
+            apply_product_copy(new_row, existing, copy)
 
             if is_update:
                 merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
@@ -1024,6 +1524,24 @@ def main(jan_list_path, img_only=False):
     else:
         print("どのAPIからもデータを取得できませんでした。")
         print("JANコードが正しいか確認してください。")
+
+    review_lines = []
+    if reviews:
+        review_lines.append(f"要確認 {len(reviews)}件")
+        review_lines.append("")
+        for item in reviews:
+            review_lines.append(f"{item['jan']} {item['name']}")
+            for note in item["notes"]:
+                review_lines.append(f"- {note}")
+            review_lines.append("")
+    else:
+        review_lines.append("要確認はありません。")
+    review_text = "\n".join(review_lines).rstrip() + "\n"
+    with open(REVIEW_PATH, "w", encoding="utf-8") as review_file:
+        review_file.write(review_text)
+    print(f"\n{'='*60}")
+    print(review_text.rstrip())
+    print(f"確認リスト: {REVIEW_PATH}")
 
 
 if __name__ == '__main__':

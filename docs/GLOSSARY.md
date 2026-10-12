@@ -19,7 +19,7 @@
 |---|---|
 | **ビルド** | `npm run build`（中身は `python3 csv_to_json.py`）。CSV を検品して、サイトが読む JSON / `data_master.js` を作る作業。 |
 | **デプロイ** | サイトを GitHub Pages に出すこと。専用コマンドは無い。出す前に `npm run build`。通ったら `git status` で確認し、自分で commit / push。 |
-| **バリデーション** | ビルド時の検品。未登録タグ、列不足、商品名重複などがあると公開を止める。 |
+| **バリデーション** | ビルド時の検品。未登録タグ、列不足、同じJANの重複などがあると公開を止める。同じ商品名でもJANが違えば警告だけで通す。 |
 | **キャッシュ** | ブラウザが古いファイルを覚えてしまうこと。直したのに画面が変わらないときは **Ctrl + F5**。 |
 | **キャッシュバスティング** | `style.css?v=日付` のように URL にバージョンを付けて、古いキャッシュを使わせない仕組み。`siteVersion` がそれ。 |
 | **マスターデータ** | 人間が編集する原本。商品は `pet925_master.ods`（`products` シートだけ）から出した `products.csv`。タグやコメントなどそれ以外は `data/*.csv` を直接編集する。 |
@@ -34,6 +34,7 @@ npm start              # CSVの変更を監視して自動ビルド
 npm run build          # 1回だけビルド（公開前の検品もこれ）
 npm test               # テスト実行
 npm run collect:all    # JANコードから商品データを自動収集してビルドまで
+npm run collect:names  # ブランドと商品名から収集し、確認ページで直して CSV に戻す
 npm run collect:img    # 既存商品の画像URLだけ取り直す（名前・説明は触らない）
 npm run desc:helper    # 既存商品の説明文だけを作り直す（ブラウザで商品名を貼る）
 npm run check:links    # 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
@@ -47,11 +48,12 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `style.css` | 見た目。 |
 | `main.js` | 画面の頭脳。ボタン、お気に入り、描画、GA4。 |
 | `search_worker.js` | 裏方の検索エンジン。件数多くても画面を固まらせない。 |
-| `common.js` | `normalize()` だけ。`main.js` と Worker の両方から読む共通処理。 |
+| `common.js` | `main.js` と Worker の両方から読む共通処理。検索の `normalize()` と、種類枠の判定（`isKindCategory` / `itemMatchesKind` / 枠の並び順）。 |
 | `comment_logic.js` | 店員コメントと、検索画面の「よく検索されているワード」をどれにするか決めるロジック。検索欄の語から cond タグ解説へ結ぶ処理も含む。 |
-| `data_master.js` | タグ・カテゴリ・ブランド・店員コメント・よく検索されているワードと、問い合わせ用の `FORMSPREE_FORM_ID`。**ビルドが生成する。手編集しない。** |
+| `data_master.js` | タグ、カテゴリ、`tagKeywords`、`searchAliases`、キーワードチップ、店員コメント、よく検索されているワード、問い合わせ用の `FORMSPREE_FORM_ID`。**ビルドが生成する。手編集しない。** |
 | `csv_to_json.py` | ビルド本体。CSV → JSON、検品。画像は取らない。 |
-| `auto_collect_all.py` | JANコードから商品名・画像・説明を API で集める。 |
+| `auto_collect_all.py` | JANから画像と商品名を取り、公式ページをもとに説明文とタグを付けて `products.csv` を更新する。 |
+| `collect_from_names.py` | ブランドと商品名から収集する。楽天検索は1商品1回。終わると確認ページが開く。 |
 | `check_links.py` | `img` と `a8` の URL が生きているか確認する。ビルドには使わない。CSV は書き換えない。 |
 | `build_report.html` | `npm run build` のたびに上書きされる確認用レポート。データ不備・必須タグ欠け・タグの矛盾・商品名からの硬い一致・お悩みタグなし（aliases.csv の当たり付き）を色分けして表示。JAN形式などはターミナル。説明文の単語ではタグを提案しない。`products.csv`/ODS は書き換えない。Git管理外（`.gitignore`）。ブラウザで開く。 |
 | `check_links_report.html` | `npm run check:links` のたびに上書きされる確認用レポート。切れ・要確認をJAN/商品名付きの表で表示。Git管理外（`.gitignore`）。ブラウザで開く。 |
@@ -60,8 +62,12 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `docs/AI_INSTRUCTIONS.md` | Gemini 用の品質ルール。16列 CSV 用と、§9 の説明専用ルールがある。 |
 | `pet_utils.py` | Python 側の共通道具（正規化、`.env` 読み込み）。`common.js` の Python 版。`check_links.py` からも読む。 |
 | `jan_list.csv` | 「今回集めたい JAN」の入力リスト。実行後は空にならない。既存 JAN の再実行は名前・画像・説明などを上書きする。 |
+| `name_list.csv` | 商品名収集の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない。 |
+| `name_collect_review.txt` | 商品名収集の要確認メモ。見送りや同じ JAN・同じ商品名の理由。実行のたびに上書き。Git管理外。直す場所は確認ページ。 |
+| `collect_review.txt` | JAN収集の要確認メモ。公式ページを特定できない、年齢や犬猫の表示が食い違う、Geminiが失敗した、など。実行のたびに上書き。Git管理外。直す場所は `products.csv`。 |
 | `data/comments.csv` | 検索結果上部の店員コメント（PC/スマホ共通）。`animal` / `cond` / `keyword`。セル内改行はダブルクォートで囲むと画面でも改行。本文の型は「説明 → ポイント → 注意点 → 当サイトは」。 |
 | `data/aliases.csv` | 検索専用の読み（`keyword,reading`）。バッジやフィルターには出ない。 |
+| `data/image_shops.csv` | Item Search の画像で、`r.r10s.jp` の次に選ぶ楽天ショップID。上の行ほど優先。収集時だけ読む。ビルドは読まない。 |
 | `data/popular_searches.csv` | 検索欄下の「よく検索されているワード」吹き出し用の語。GA4 を見て出してよい語だけ手で書く。`word` 列のみ。 |
 | `.env` | APIキーなど秘密情報。Git に上げない。 |
 | `package.json` | プロジェクトの身分証明書。`npm run ○○` の定義もここ。Git に含める。 |
@@ -94,15 +100,16 @@ product_data.json + data_master.js
 | **JANコード** | バーコードの数字。商品の一意な ID。お気に入りのキーにも使う。 |
 | **チャンク** | 巨大 JSON を `product_data_0.json` のように分割した塊。1ファイル最大 5000件。 |
 | **名寄せ** | 同じメーカーのシリーズを、バッジではメーカー名に揃えること。表示も検索も `products.csv` の `brand` 列そのもの。 |
-| **rules.csv のキーワード** | 「グレインフリー」と書いたら `gf` タグを付ける、など。使い道は2つ：収集時（`GEMINI_API_KEY` 無し/失敗時のフォールバック）、既にタグが付いている商品の検索補助（読みの追加）。ビルドの確認レポートでは、同じ語を**商品名だけ**に当てて付け忘れの硬い一致を出す（説明文は見ない。タグは自動では付けない。正は `products.csv` の `tags` 列） |
+| **rules.csv のキーワード** | 「グレインフリー」と書いたら `gf`、などの語表。収集のタグ付けには使わない。使い道は、付いているタグの検索用の読みと、ビルドが商品名だけに当てる付け忘れ確認。説明文は見ない。タグは自動では付けない。正は `products.csv` の `tags` 列 |
 | **aliases.csv（検索エイリアス）** | タグとは無関係な、検索専用の読み・別名表。`name`/`brand`/`desc` に `keyword` があれば `reading` を検索対象へ足すだけで、バッジ・商品名・フィルターには一切出てこない。英語表記のブランド（`TripeDry`→`トライプドライ`）や漢字語（`納豆菌`→`なっとうきん`）をかな・カタカナでも検索できるようにするための表。ビルドレポートの「お悩みタグなし」は、この keyword が名前・ブランド・説明のどこにあるかも出す。 |
 | **keyword_chips.csv** | カードの「キーワード」チップの唯一の語表（`小型犬` など）。名前・ブランド・説明にあればチップになる。`aliases.csv` と `rules.csv` はカードに出さない。フィルターは増えない。 |
+| **image_shops.csv** | Item Search が返した最大10件のうち、`r.r10s.jp` が無いときに先に選ぶショップIDの表。`shop` 列。上の行ほど優先。収集（`collect`）だけが読む。ビルドは読まない。空、またはファイルが無いときは、この優先なしで10件の中から選ぶ。 |
 | **search_alias** | `aliases.csv` の判定結果として、ビルド時に商品ごとに作られる検索専用の裏フィールド。画面には出ない。 |
 | **`label`** | 画像左上の金色バッジ。`#` なら出さない。例: `小分けパック`。検索・絞り込みには使わない。 |
 | **`promo`** | 説明文とタグのあいだのオレンジ文言。`#` なら出さない。例: `公式サンプル有り`。検索・絞り込みには使わない。 |
 | **exclude_tags** | 任意列。ビルドの「商品名からの硬い一致」提案だけを、その商品について黙らせる。説明文では提案しないので日常の主経路ではない。 |
 | **追加マスター** | `data/` の CSV のうち、products / categories / tags / rules / aliases 以外。ビルドが検証せず `data_master.js` の同名変数にする。`comments.csv` と `popular_searches.csv` と `keyword_chips.csv` がそれ。 |
-| **フォールバック** | 本命が失敗したときの予備。画像は 楽天v2 → 楽天Item → Yahoo の順。 |
+| **フォールバック** | 本命が失敗したときの予備。画像は 楽天v2 → 楽天Item → Yahoo の順。楽天Itemの10件は `r.r10s.jp`、次に `image_shops.csv` の上から順。 |
 | **説明の取り直し** | `collect:all` の `desc` がいまいちなとき、`npm run desc:helper` で説明だけ作り、CSV に手で貼る作業。タグは変更しない。再収集は名前や画像も上書きするので使わない。 |
 
 タグのグループ（`tags.csv`）:
@@ -112,7 +119,7 @@ product_data.json + data_master.js
 - **cond** … 涙やけ、腎臓ケア、尿路ケア、穀物不使用など（複数選べる）。種類枠。デフォルトで開く（フード）
 - **種類枠** … `animal` / `age` 以外。同時に1つだけ開く。あとから `care` / `out` を categories と tags に足せる。どの種類枠のタグも無い商品はフード
 
-コード上の総称は `kind`（画面には出さない）。
+コード上の総称は `kind`（画面には出さない）。開閉と「タグ無しはフード」の判定は `common.js`。デフォルト以外の種類枠は URL の `kind` に載る。
 
 CSV の列の意味:
 
@@ -141,7 +148,7 @@ CSV の列の意味:
 | **CLS** | 操作した瞬間にボタンがガタつく現象。幅を固定して防いでいる。 |
 | **lazy loading** | 画面外の画像は後から読む。`loading="lazy"`。 |
 | **プレースホルダー** | 画像が無いときの「No Image」。外部サイトに頼らず SVG で出している。 |
-| **SPAっぽい動き** | ページ全体を再読み込みせず、検索 ↔ 結果を切り替える。URL の `?q=` も更新する。 |
+| **SPAっぽい動き** | ページ全体を再読み込みせず、検索 ↔ 結果を切り替える。URL には `?q=` に加え、選んだフィルターと、デフォルト以外の種類枠（`kind`）も載る。 |
 | **検索案内吹き出し** | サイト説明の直後・検索窓の前。使い方の固定文（キーワード／タグで最適な1番を探す）。PC でも出す。`index.html` の `.search-guide-teaser`。結果画面では検索 View ごと消える。 |
 | **結果画面の店員吹き出し** | 検索結果上部。`comments.csv` の接客文。PC/スマホ共通。セル内改行は画面でも改行（`pre-line`）。本文は `escapeHtml` してから出す。型は「説明→ポイント→注意→当サイトは」。`.result-comment-area`。 |
 | **検索ヒント吹き出し** | スマホの検索欄下。店員アイコン＋吹き出しで「よく検索されているワードは〇〇、〇〇、〇〇です」。PC では出さない。語が無ければ隠す。`.search-hint-teaser`。 |
@@ -154,7 +161,7 @@ CSV の列の意味:
 | **メインスレッド** | 画面描画担当。ここが忙しいとフリーズする。だから検索を Worker に逃がしている。 |
 | **正規化 (`normalize`)** | 「ネコ」と「ねこ」、「ＮＵＴＲＯ」と「nutro」を同じとみなす前処理。`common.js`。 |
 | **インデックス** | 検索用に事前につくった文字列。`_searchFullText`（全文）、`_weightedFields`（場所別）。 |
-| **重み付けスコア** | ヒットした場所で点数を変える。商品名 100点、完全一致 +500、ブランド 50、タグ 20、説明文 5。高い順に並ぶ。 |
+| **重み付けスコア** | ヒットした場所で点数を変える。商品名 100点、完全一致 +500、ブランド 50、タグ 20、説明文 5、検索別名（`search_alias`）5。高い順に並ぶ。 |
 | **AND検索** | 入力した単語がすべて含まれる商品だけ残す。 |
 | **IndexedDB** | ブラウザ内の大きめ倉庫。商品データを保存し、2回目以降は通信を減らす。 |
 | **localStorage** | 小さめ倉庫。お気に入り（`pet925_favs`）を保存。ドメインが変わると消える。 |
@@ -212,7 +219,7 @@ CSV の列の意味:
 | **リファクタリング** | 動きは変えず、読みやすく直すこと。 |
 | **ユニットテスト** | 小さな関数単体のテスト。`tests/`、`npm test`（Jest）。今は `common.js` と `comment_logic.js` だけ。全ファイルには書かない。 |
 | **テストスイート** | テストファイル1つ分。`npm test` の `Test Suites: 2` はファイルが2つ、という意味。 |
-| **テストケース** | 個々の確認項目。今は41件（`normalize` と店員コメント・よく検索されているワード）。スイート数よりこちらが「何を守っているか」。 |
+| **テストケース** | 個々の確認項目。今は42件（`normalize` 7、種類枠 5、店員コメント・よく検索されているワード 30）。スイート数よりこちらが「何を守っているか」。 |
 | **モック** | 本物の代わりに用意する偽物（画面、API、Worker）。増やすとテスト自体が壊れやすいので、このサイトでは DOM や外部 API までモックしない。 |
 | **JSDoc** | 関数の上に書くコメント。`@param` は引数、`@returns` は戻り値、`@type` は変数の型。プログラムは無視し、エディタだけが読む。 |
 | **`@ts-check`** | ファイル先頭に書くと、そのファイルだけ型を検査する。今は `common.js` と `comment_logic.js`。`jsconfig.json` の `checkJs` は `false`（全体オフ、個別にオン）。 |
@@ -228,12 +235,13 @@ CSV の列の意味:
 | やりたいこと | 見る場所 |
 |---|---|
 | タグやフィルターの名前を変えたい | `data/tags.csv` → ビルド → `data_master.js` が更新される |
-| 検索の当たり方を変えたい | `search_worker.js` のスコア、`common.js` の `normalize` |
+| 検索の当たり方を変えたい | `search_worker.js` のスコア、`common.js` の `normalize`。種類枠の当たり方は `common.js` の `itemMatchesKind` |
 | 画面の動きを変えたい | `main.js` |
 | 見た目を変えたい | `style.css` / `index.html` |
-| 商品を増やしたい | `jan_list.csv` → `npm run collect:all`、または ODS を手編集 |
+| 商品を増やしたい | JAN があるときは `jan_list.csv` → `npm run collect:all`。ブランドと商品名だけのときは `name_list.csv` → `npm run collect:names`。手入力は ODS |
 | 説明文だけ作り直したい | `npm run desc:helper` → `desc` 列に貼る（`tags` は触らない） → ビルド |
 | 画像URLだけ取り直したい | `jan_list.csv` → `npm run collect:img`（名前・説明は触らない） |
+| Item Search で優先するショップを足したい | `data/image_shops.csv` にショップIDの行を足す（上ほど優先） → 次回の `collect`。ビルド不要 |
 | ビルドの確認推奨・エラーを全件見たい | `npm run build` 後に `build_report.html` をブラウザで開く。JAN形式などはターミナル全件。必須欠け等はターミナル先頭10件 |
 | リンク切れ・要確認を全件見たい | `npm run check:links` 後に `check_links_report.html` をブラウザで開く |
 | 公開したい | `npm run build` → `git status` → commit / push。手順は `docs/MANUAL.md` §9 |
@@ -261,7 +269,7 @@ CSV の列の意味:
 | **ソースコード** | 人間が書いたプログラムの本文。 | `main.js` や `csv_to_json.py` |
 | **実行する** | 書いた命令をコンピュータにやらせること。 | ブラウザが JS を動かす / ターミナルで `python3` を動かす |
 | **フロントエンド** | ユーザーのブラウザ側。画面・操作。 | `index.html`, `style.css`, `main.js` |
-| **バックエンド** | サーバー側。このサイトは本格的なサーバーを持たず、ビルド用の Python がその役割に近い。 | `csv_to_json.py`, `auto_collect_all.py`, 説明取り直し時の `desc_helper.py` |
+| **バックエンド** | サーバー側。このサイトは本格的なサーバーを持たず、ビルド用の Python がその役割に近い。 | `csv_to_json.py`, `auto_collect_all.py`, `collect_from_names.py`, 説明取り直し時の `desc_helper.py` |
 | **クライアント** | データを「使う側」。ここではブラウザ。 | 訪問者の Chrome など |
 | **サーバー** | データを「出す側」。 | GitHub Pages、楽天 API、Gemini API |
 | **ライブラリ** | 他人が作った便利な部品。自分のサイト本体には混ぜないことも多い。 | Python の `requests`、テスト用の Jest |
@@ -284,7 +292,7 @@ CSV の列の意味:
 | **HTML** | ページの構造（見出し、ボタン、入力欄）。中身の骨組み。 | `index.html` |
 | **CSS** | 見た目（色、余白、並び方、スマホ対応）。 | `style.css` |
 | **JavaScript (JS)** | 動き（検索、お気に入り、画面切り替え）。 | `main.js`, `search_worker.js` など |
-| **Python** | データの検品・変換・API収集。ブラウザでは動かない。 | `csv_to_json.py`, `auto_collect_all.py` |
+| **Python** | データの検品・変換・API収集。ブラウザでは動かない。 | `csv_to_json.py`, `auto_collect_all.py`, `collect_from_names.py` |
 | **JSON** | データの保存形式（言語というよりフォーマット）。 | `product_data.json` |
 | **CSV** | 表形式のテキスト。人間が編集する。 | `data/products.csv` |
 | **Bash** | ターミナルで打つ命令の言語。 | `npm run build` などの裏側 |
@@ -542,7 +550,7 @@ Python と JS の対応（同じことをするとき）:
 | **`mailto:`** | `mailto:someone@example.com` のように書くと、メールソフトが開く。宛先は必ず見える。 |
 | **ステータスコード** | 結果の番号。`200` 成功、`404` 見つからない、`503` 混雑。 |
 | **ヘッダー** | リクエストに添えるメモ。`User-Agent`、`Content-Type`、`Origin` など。 |
-| **クエリパラメータ** | URL の `?` 以降。`?q=涙やけ` のように検索条件を載せる。 |
+| **クエリパラメータ** | URL の `?` 以降。`?q=涙やけ` のほか、`animal` / `age` / `cond` などのフィルターと、デフォルト以外の `kind` も載る。 |
 | **API** | プログラム同士の窓口。「この形式で聞けば、この形式で返す」。楽天 API、Gemini API。 |
 | **JSON API** | やり取りの中身が JSON のもの。今どきの主流。 |
 | **エンドポイント** | API の具体的な URL。 |
@@ -591,7 +599,7 @@ Python と JS の対応（同じことをするとき）:
 | **SyntaxError** | 書き方が壊れている | 括弧の閉じ忘れ、カンマ不足 |
 | **404** | ファイルが無い | パス間違い、まだビルドしていない |
 | **403** | 権限がない | API キーやドメイン制限 |
-| **503** | 相手が混んでいる | Gemini / 楽天。少し待ってリトライ |
+| **503** | 相手が混んでいる | Gemini / 楽天。収集の Gemini は 503 と 429 を最大2回送り直す。それでも失敗した商品は既存の説明文を残す |
 | **CORS error** | ブラウザが通信を止めた | ローカルの開き方、API 側の許可設定 |
 | **ENOENT** | ファイルが見つからない（Python/Node） | パスや作業ディレクトリが違う |
 | **Module not found** | 部品が無い | `npm install` 忘れ |

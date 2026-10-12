@@ -585,7 +585,13 @@ def convert(exit_on_error=True):
         brand_id = res_row['brand_id']
 
         if dup_key in seen_names:
-            validation_errors.append(f"行 {ln}: 商品名 '{res_row['name']}' が重複しています。(既出: 行 {seen_names[dup_key]})")
+            prev_ln, prev_jan = seen_names[dup_key]
+            if jan_val != '#' and prev_jan != '#' and jan_val != prev_jan:
+                validation_warnings.append(
+                    f"行 {ln}: 商品名 '{res_row['name']}' は行 {prev_ln} と同じです。JANが違うため別商品として残します。"
+                )
+            else:
+                validation_errors.append(f"行 {ln}: 商品名 '{res_row['name']}' が重複しています。(既出: 行 {prev_ln})")
         else:
             # 類似商品チェック（同じブランド内で 95% 以上一致するものがあるか）
             if brand_id not in names_by_brand: names_by_brand[brand_id] = []
@@ -593,7 +599,7 @@ def convert(exit_on_error=True):
                 close_matches = difflib.get_close_matches(norm_name, names_by_brand[brand_id], n=1, cutoff=0.95)
                 if close_matches:
                     validation_warnings.append(f"行 {ln}: '{res_row['name']}' は既出の '{close_matches[0]}' と非常に似ています。")
-            seen_names[dup_key] = ln
+            seen_names[dup_key] = (ln, jan_val)
             names_by_brand[brand_id].append(norm_name)
         
         # お気に入り管理用の不変なIDを付与

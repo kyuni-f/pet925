@@ -11,3 +11,5 @@ __pycache__/
 # 確認用レポート（npm run build / check:links のたびに上書きされる。個人の確認用でGit管理は不要）
 build_report.html
 check_links_report.html
+collect_review.txt
+name_collect_review.txt

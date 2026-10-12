@@ -702,6 +702,25 @@ function removeSingleFilter(cat, val) { // 特定のフィルターを解除
 }
 
 /**
+ * ショップ検索に渡すキーワードを組み立てる。
+ * 商品名先頭のブランド重複と、括弧内の説明（例: （おなかの健康を維持したい犬用））は外す。
+ * @param {string} brand 商品のブランド名
+ * @param {string} name 商品名
+ * @returns {string}
+ */
+function buildShopSearchQuery(brand, name) {
+    const brandName = (brand && brand !== '#') ? String(brand).trim() : '';
+    let productName = (name && name !== '#') ? String(name) : '';
+    productName = productName
+        .replace(/（[^）]*）/g, ' ')
+        .replace(/\([^)]*\)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (brandName && productName.startsWith(brandName)) return productName;
+    return [brandName, productName].filter(Boolean).join(' ');
+}
+
+/**
  * モールごとの検索・アフィリエイトURLを生成する。
  * @param {'amz'|'rak'|'yah'} shop 対象ショップ
  * @param {string} brand 商品のブランド名
@@ -711,9 +730,8 @@ function removeSingleFilter(cat, val) { // 特定のフィルターを解除
  * @returns {string} 生成されたURL（未対応ショップなら'#'）
  */
 function getSearchUrl(shop, brand, name, fallbackUrl, jan) { // モールごとの検索・アフィリエイトURLを生成
-    // 商品名（ブランド名＋商品名）で検索することで、JANコード未対応の出品者もヒットさせる
-    const searchVal = [brand, name].filter(v => v && v !== '#').join(' ');
-    const q = encodeURIComponent(searchVal);
+    // 商品名で検索することで、JANコード未対応の出品者もヒットさせる
+    const q = encodeURIComponent(buildShopSearchQuery(brand, name));
 
     // CSVにURLがあればそれを使用、なければ検索URLを生成
     let targetShopUrl = (fallbackUrl && fallbackUrl !== '#') ? fallbackUrl : '';

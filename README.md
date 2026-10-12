@@ -14,21 +14,23 @@
 
 ## 📂 構成ファイル (Context)
 ### 📂 Directory Structure
-- **`data/`** : `pet925_master.ods` は `products` シートだけ。マクロで `products.csv` を書き出す。それ以外のマスター（`categories.csv` / `tags.csv` / `rules.csv` / `aliases.csv` / `comments.csv` / `popular_searches.csv` / `keyword_chips.csv`）は CSV を直接編集する
+- **`data/`** : `pet925_master.ods` は `products` シートだけ。マクロで `products.csv` を書き出す。それ以外のマスター（`categories.csv` / `tags.csv` / `rules.csv` / `aliases.csv` / `comments.csv` / `popular_searches.csv` / `keyword_chips.csv` / `image_shops.csv`）は CSV を直接編集する
 - **`index.html`** : サイト本体（ルート配置により公開を簡素化）
 - **`csv_to_json.py`** : Pythonによる統合ビルド・バリデーションスクリプト（CSV→JSON変換、データ検証、画像ローカルキャッシュ参照）。実行ごとに確認用の`build_report.html`（データ不備・必須タグ欠け・矛盾・商品名の硬い一致・お悩みタグなしを色分け表示。説明文ではタグを提案しない。Git管理外）も出力する
-- **`pet_utils.py`** : `csv_to_json.py` / `auto_collect_all.py` / `check_links.py` から読む共通ユーティリティ（文字列/JANコードの正規化、`.env`読み込み、CSV読み込み、楽天/Yahoo API共通定数）。JS側の`common.js`のPython版に相当
+- **`pet_utils.py`** : `csv_to_json.py` / `auto_collect_all.py` / `collect_from_names.py` / `check_links.py` から読む共通ユーティリティ（文字列/JANコードの正規化、`.env`読み込み、CSV読み込み、楽天/Yahoo API共通定数）。JS側の`common.js`のPython版に相当
 - **`search_worker.js`** : Web Workerによる非同期検索エンジン
-- **`common.js`** : `main.js`と`search_worker.js`の両方から読み込まれる共通ロジック（検索キーワードの正規化`normalize()`など）
+- **`common.js`** : `main.js`と`search_worker.js`の両方から読み込まれる共通ロジック。検索キーワードの正規化`normalize()`と、種類枠の判定（`isKindCategory` / `itemMatchesKind` / 枠の並び順）
 - **`comment_logic.js`** : 店員コメント（`pickStoreComments()` / `pickKeywordComments()` / 検索語→condタグ紐付け）と、検索画面のよく検索されているワード（`pickPopularSearchWords()`）の選定ロジック。DOM操作から分離し、Jestでのユニットテストを可能にしている
 - **`jsconfig.json`** : エディタ上の型チェック設定。`checkJs`は全体では無効にし、ファイル先頭に`// @ts-check`があるファイル（`common.js`/`comment_logic.js`）だけがオプトインで検査される。`main.js`/`data_master.js`は`// @ts-check`を付けていないため検査対象外（ただしグローバル変数の補完・定義ジャンプのために`include`には含めている）
 - **`tests/`** : Jestによるユニットテスト（`npm test`で実行）
 - **`product_data.json`** : 検索エンジンが読み込む商品データベース（メタ情報）
 - **`product_data_*.json`** : 商品データの分割チャンク（ビルド時に生成）
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
-- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv`）から楽天/Yahoo!/Gemini APIを使い全自動で `products.csv` を生成するスクリプト
+- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。楽天に商品説明が無く `a8` も空のときは、容量を外した商品名で Tavily の基本検索を1回し、メーカーの商品ページだけを `a8` に入れる（`.env` の `TAVILY_API_KEY`。JANは検索語に入れない）。商品名は公式の見出しにし、容量は外して空の `size` へ入れる。説明文は Gemini が1回書く。タグはプログラムが公式ページの表示行から決める。食い違いと失敗は `collect_review.txt`（Git管理外）
+- **`collect_from_names.py`** : ブランドと商品名（`name_list.csv`）から収集する。楽天 Product Search は1商品につき1回で、その応答の JAN と画像を使う。終わるとブラウザの確認ページが開き、「CSVに反映」で商品名・ブランド・タグ・説明文・容量だけを書き戻す（`npm run collect:names`）。ビルドはしない
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）
+- **`name_list.csv`** : `collect_from_names.py` の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない
 - **`data_master.js`** : フィルターや店員コメントなどのマスタースクリプト
 - **`package.json`** : プロジェクトの設定と依存関係を管理する「身分証明書」
 - **`package-lock.json`** : インストールされたライブラリのバージョンを完全に固定する「検品名簿」
@@ -55,16 +57,19 @@ npm test
 # 6. 商品を増やす（JAN収集 + ビルド）
 npm run collect:all
 
-# 7. 既存商品の説明文だけを作り直す
+# 7. 商品を増やす（ブランドと商品名。確認ページで直してからビルド）
+npm run collect:names
+
+# 8. 既存商品の説明文だけを作り直す
 npm run desc:helper
 
-# 8. 既存商品の画像URLだけ取り直す（名前・説明は触らない）
+# 9. 既存商品の画像URLだけ取り直す（名前・説明は触らない）
 npm run collect:img
 
-# 9. 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
+# 10. 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
 npm run check:links
 
-# 10. 公開（ビルドが通ったら git）
+# 11. 公開（ビルドが通ったら git）
 git status
 git add 載せるファイル
 git commit -m "メッセージ"
@@ -83,10 +88,12 @@ git push
 |---|---|---|
 | **①** | **楽天Product Search API(v2)** （商品価格ナビAPIのマイクロサービス版） | 透かし・ロゴなしの公式カタログ画像（`r.r10s.jp`）。**最優先** |
 | **①'** | 名前は取れたが画像が無いとき | 画像だけ Item Search → 容量違いの兄弟SKU → Yahoo で補完（商品名は変えない） |
-| ② | 楽天Item Search API | 製品ごと取れないときのフォールバック。画像あり出品を最大10件見て `r.r10s.jp` を優先 |
+| ② | 楽天Item Search API | 製品ごと取れないときのフォールバック。画像あり出品を最大10件見て `r.r10s.jp`、次に `data/image_shops.csv` の上から順のショップを優先 |
 | ③ | Yahoo!ショッピングAPI | 最終フォールバック |
 
 画像列だけ直すときは `npm run collect:img`（`--img-only`）。名前・説明は上書きしません。
+
+ブランドと商品名から増やす `npm run collect:names` も、画像は同じ Product Search の応答から取ります。カタログ画像が空のときだけ、上の ①' 以降で補います。JAN でもう一度 Product Search はしません。
 
 一方 **`csv_to_json.py`（ビルドスクリプト）は画像を取得しません**。純粋にCSV→JSON変換とデータ検証のみを行い、`img` 列については `images/{JANコード}.拡張子` というファイルがプロジェクト直下に手動で置かれていればそれを優先採用する「ローカルキャッシュ参照」機能のみを持ちます。
 

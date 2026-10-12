@@ -9,6 +9,7 @@
     "collect": "python3 auto_collect_all.py",
     "collect:all": "python3 auto_collect_all.py jan_list.csv && python3 csv_to_json.py",
     "collect:img": "python3 auto_collect_all.py jan_list.csv --img-only",
+    "collect:names": "python3 collect_from_names.py name_list.csv",
     "desc:helper": "python3 desc_helper.py",
     "check:links": "python3 check_links.py"
   },
