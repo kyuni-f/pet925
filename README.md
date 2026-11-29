@@ -26,8 +26,9 @@
 - **`product_data.json`** : 検索エンジンが読み込む商品データベース（メタ情報）
 - **`product_data_*.json`** : 商品データの分割チャンク（ビルド時に生成）
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
-- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。楽天に商品説明が無く `a8` も空のときは、容量を外した商品名で Tavily の基本検索を1回し、メーカーの商品ページだけを `a8` に入れる（`.env` の `TAVILY_API_KEY`。JANは検索語に入れない）。商品名は公式の見出しにし、容量は外して空の `size` へ入れる。説明文は Gemini が1回書く。タグはプログラムが公式ページの表示行から決める。食い違いと失敗は `collect_review.txt`（Git管理外）
+- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。楽天説明が薄いときは Gemini の Google検索連携で公式情報を調べ、50〜70字の説明文とタグを生成する。食い違いと失敗は `collect_review.txt`（Git管理外）
 - **`collect_from_names.py`** : ブランドと商品名（`name_list.csv`）から収集する。楽天 Product Search は1商品につき1回で、その応答の JAN と画像を使う。終わるとブラウザの確認ページが開き、「CSVに反映」で商品名・ブランド・タグ・説明文・容量だけを書き戻す（`npm run collect:names`）。ビルドはしない
+- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 10件」）をもとに、Gemini Google検索連携で未登録商品を調べ、最小容量JANを `data/jan_list.csv` へ書き出す
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）
 - **`name_list.csv`** : `collect_from_names.py` の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない
@@ -63,13 +64,16 @@ npm run collect:names
 # 8. 既存商品の説明文だけを作り直す
 npm run desc:helper
 
-# 9. 既存商品の画像URLだけ取り直す（名前・説明は触らない）
+# 9. テーマからJANを自動発見（data/theme_list.txt -> data/jan_list.csv）
+npm run discover:auto
+
+# 10. 既存商品の画像URLだけ取り直す（名前・説明は触らない）
 npm run collect:img
 
-# 10. 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
+# 11. 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
 npm run check:links
 
-# 11. 公開（ビルドが通ったら git）
+# 12. 公開（ビルドが通ったら git）
 git status
 git add 載せるファイル
 git commit -m "メッセージ"

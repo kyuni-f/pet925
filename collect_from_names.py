@@ -44,11 +44,12 @@ from auto_collect_all import (
     RAKUTEN_ACCESS_KEY,
     RAKUTEN_APP_ID,
     GEMINI_API_KEY,
-    TAVILY_API_KEY,
     WEIGHT_RE,
     _get_with_retry,
     apply_product_copy,
     apply_sibling_images,
+    fetch_product_search_v2,
+    find_smallest_jan_with_gemini_grounding,
     load_allowed_tags,
     merge_into_existing,
     product_image_url,
@@ -629,8 +630,35 @@ def collect_one(brand, name, allowed_tags, existing_rows, existing_index, fieldn
         return None, {"title": f"{brand} / {name}", "notes": [error], "candidates": []}
     chosen, reason, candidates = choose_smallest(products, brand, name)
     if not chosen:
-        print(f"  ⚠️ {reason}")
-        return None, {"title": f"{brand} / {name}", "notes": [reason], "candidates": candidates}
+        if GEMINI_API_KEY:
+            print(f"  ℹ️ 楽天検索だけでは確定できないため、Gemini GroundingでJANを探索します")
+            fallback = find_smallest_jan_with_gemini_grounding(
+                brand,
+                name,
+                exclude_jans=set(existing_index.keys()),
+                exclude_names={normalize_text(row.get("name", "")) for row in existing_rows},
+            )
+            jan = fallback.get("jan") or ""
+            if jan:
+                gemini_data = fetch_product_search_v2(jan) or {}
+                if gemini_data.get("name"):
+                    chosen = {
+                        "productCode": jan,
+                        "productName": gemini_data.get("name"),
+                        "makerName": gemini_data.get("makerName"),
+                        "brandName": gemini_data.get("brandName"),
+                        "productDescription": gemini_data.get("description"),
+                        "catalogPrice": gemini_data.get("catalogPrice"),
+                        "mediumImageUrl": gemini_data.get("image"),
+                    }
+                    print(f"  ✅ Gemini候補JANを採用: {jan}")
+                else:
+                    reason = "GeminiでJANは特定できましたが、楽天で商品情報を取得できませんでした"
+            else:
+                reason = fallback.get("reason") or reason
+        if not chosen:
+            print(f"  ⚠️ {reason}")
+            return None, {"title": f"{brand} / {name}", "notes": [reason], "candidates": candidates}
 
     facts = product_to_result(chosen) or {}
     catalog = facts.get("name") or catalog_name(chosen)
@@ -687,10 +715,7 @@ def main(name_list_path):
         print("🔑 Gemini API: 設定済み（説明文だけ自動生成。タグはプログラムが判定）")
     else:
         print("⚠️ Gemini API: 未設定（説明文は自動生成されません）")
-    if TAVILY_API_KEY:
-        print("🔑 Tavily API: 設定済み（楽天に説明が無い商品の公式ページ検索）")
-    else:
-        print("⚠️ Tavily API: 未設定（公式ページは検索しません）")
+    print("🔎 公式情報探索: Gemini Google検索連携を使用")
 
     allowed_tags = load_allowed_tags()
     names = load_name_list(name_list_path)

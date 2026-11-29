@@ -10,20 +10,15 @@ JANコードリストから全自動で products.csv 行を生成する統合ス
   1. Product Search API v2 → 商品名・画像・メーカー名・説明文・価格を一発取得
   2. 名前は取れたが画像が無い場合、画像だけ Item Search → 兄弟SKU → Yahoo の順で補完
   3. 取得できなければ Item Search API にフォールバック（商品名ごと）
-  4. 楽天の商品説明が無く、a8 も未設定なら、Tavily の基本検索で公式ページ候補を開く
-     （TAVILY_API_KEY があるときだけ。JANは検索語に入れない。--img-only ではスキップ）
-  5. 公式ページの商品名を使い、容量は商品名から外して size 列へ入れる（size が空のときだけ）
-  6. GEMINI_API_KEY があれば、そのページの表示行と説明の1段落だけを渡して説明文を1回書く
-     （--img-only ではスキップ）。失敗した行の既存の説明文は残す
-  7. タグはプログラムが、表示行と、説明文のうちページにもある語から決める
-  8. 食い違い・失敗は collect_review.txt に出す
-  9. products.csv に追記
+  4. 楽天の商品説明が無い、または薄いときは Gemini + Google検索連携で公式情報を探す
+  5. 公式情報を根拠に、50〜70字の説明文と tags.csv 由来タグを生成する
+  6. 食い違い・失敗は collect_review.txt に出す
+  7. products.csv に追記
 
   --img-only: 既存行の img 列だけ更新する。名前・説明・タグは触らない。
 
 注意:
   GEMINI_API_KEY が .env に設定されている場合、説明文とタグの自動生成が有効になります。
-  TAVILY_API_KEY があれば、楽天に説明が無い商品の公式ページ検索も有効になります。
   設定がない場合でも、楽天APIから取得できる情報だけで products.csv は完成します（タグはrules.csvベース）。
 """
 
@@ -37,7 +32,6 @@ import unicodedata
 import random
 import requests
 from difflib import SequenceMatcher
-from io import StringIO
 from urllib.parse import urlparse
 
 from desc_helper import fetch_url_facts
@@ -90,8 +84,7 @@ RAKUTEN_APP_ID = get_env_value("RAKUTEN_APP_ID")
 RAKUTEN_ACCESS_KEY = get_env_value("RAKUTEN_ACCESS_KEY")
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
-TAVILY_API_KEY = get_env_value("TAVILY_API_KEY")
-TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+GEMINI_MODEL = "gemini-2.5-flash"
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
 PAGE_TEXT_LIMIT = 12000
@@ -572,7 +565,7 @@ def fetch_yahoo_shopping(jan):
     return None
 
 # ─────────────────────────────────────────────
-# 公式ページ候補（Tavily は検索だけ。本文は Python が開く）
+# 公式情報探索で使う共通関数
 # ─────────────────────────────────────────────
 def _host_of(url):
     host = (urlparse(url).hostname or "").lower().rstrip(".")
@@ -711,73 +704,140 @@ def align_species_tags(tags, source_text):
     return kept
 
 
-def search_tavily(query):
-    """基本検索1回。本文抽出は使わない（クレジットを1回分に保つ）。"""
-    if not TAVILY_API_KEY or not query:
-        return []
-    print(f"  🔎 Tavilyで検索: {query}")
+def _extract_first_json(text):
+    raw = (text or "").replace("```json", "").replace("```", "").strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end <= start:
+        return None
     try:
-        resp = requests.post(
-            TAVILY_SEARCH_URL,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {TAVILY_API_KEY}",
-            },
-            json={
-                "query": query,
-                "search_depth": "basic",
-                "topic": "general",
-                "max_results": 5,
-                "include_answer": False,
-                "include_raw_content": False,
-            },
-            timeout=20,
-        )
+        return json.loads(raw[start:end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def _gemini_json(prompt, use_grounding=False, retries=2):
+    if not GEMINI_API_KEY:
+        return None, "GEMINI_API_KEY が未設定です"
+    api_url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1},
+    }
+    if use_grounding:
+        payload["tools"] = [{"google_search": {}}]
+    for attempt in range(retries + 1):
+        try:
+            resp = requests.post(api_url, json=payload, timeout=45)
+        except Exception as e:
+            if attempt < retries:
+                time.sleep(8)
+                continue
+            return None, f"Gemini通信エラー: {e}"
+        if resp.status_code in (429, 500, 503) and attempt < retries:
+            time.sleep(8)
+            continue
         if resp.status_code != 200:
-            print(f"  ⚠️ Tavily API エラー {resp.status_code}")
-            return []
-        results = resp.json().get("results") or []
-    except Exception as e:
-        print(f"  ⚠️ Tavily API エラー: {e}")
-        return []
-    pages = []
-    for item in results:
-        if not isinstance(item, dict):
-            continue
-        url = _http_url(item.get("url"))
-        if not url or is_mall_url(url):
-            continue
-        pages.append({"url": url, "title": (item.get("title") or "").strip()})
-    return pages
+            return None, f"Gemini API エラー {resp.status_code}"
+        try:
+            data = resp.json()
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None, "Gemini応答を読めませんでした"
+        parsed = _extract_first_json(text)
+        if not parsed:
+            return None, "Gemini応答がJSON形式ではありません"
+        return parsed, ""
+    return None, "Geminiが応答しませんでした"
 
 
-def gather_official_pages(product_name, existing_a8):
-    """
-    楽天の説明が無いときだけ呼ぶ。
-    a8 が既にあればそのページだけ開く（検索はしない）。
-    無ければ Tavily で候補を探し、モールを除いて最大2ページ開く。
-    """
-    known = _http_url(existing_a8)
-    if known:
-        text = fetch_page_excerpt(known, product_name)
-        if not text:
-            return []
-        print("  📄 設定済みの公式URLを説明の根拠にします")
-        return [{"url": known, "title": "", "text": text}]
-    if not TAVILY_API_KEY:
-        return []
-    opened = []
-    for cand in search_tavily(official_search_query(product_name)):
-        if len(opened) >= OFFICIAL_PAGE_LIMIT:
-            break
-        text = fetch_page_excerpt(cand["url"], product_name)
-        if not text:
-            continue
-        opened.append({"url": cand["url"], "title": cand["title"], "text": text})
-        print(f"    候補: {cand['url'][:70]}")
-    if not opened:
-        print("  ⚠️ 公式ページの候補を開けませんでした")
-    return opened
+def _ordered_allowed_tags(raw_tags, allowed_tags):
+    found = []
+    for value in raw_tags or []:
+        key = normalize_text(value)
+        if key and key in allowed_tags and key not in found:
+            found.append(key)
+    found = align_species_tags(found, " ".join(found))
+    ordered = []
+    for key in TAG_ORDER:
+        if key in found and key not in ordered:
+            ordered.append(key)
+    return ordered
+
+
+def find_smallest_jan_with_gemini_grounding(brand, name, exclude_jans=None, exclude_names=None):
+    exclude_jans = sorted({j for j in (exclude_jans or set()) if j})
+    exclude_names = sorted({n for n in (exclude_names or set()) if n})
+    prompt = f"""あなたは日本国内の商品リサーチ担当です。
+Google検索連携を使い、次の商品条件に一致する単品商品のうち、最も容量が小さい（お試しサイズ）商品の13桁JANを1件だけ特定してください。
+
+【ブランド】{brand}
+【シリーズ・商品名】{name}
+【除外JAN】{", ".join(exclude_jans[:40]) or "なし"}
+【除外商品名】{", ".join(exclude_names[:20]) or "なし"}
+
+必ず日本国内流通の商品を優先し、13桁JAN以外は返さないでください。
+説明文は不要。JSONのみ:
+{{"jan":"", "product_name":"", "size_hint":"", "source_urls":[""], "reason":""}}"""
+    parsed, error = _gemini_json(prompt, use_grounding=True)
+    if not parsed:
+        return {"jan": "", "reason": error or "GeminiがJANを返せませんでした"}
+    jan = normalize_jan(parsed.get("jan") or "")
+    if not (jan.isdigit() and len(jan) == 13):
+        return {"jan": "", "reason": "13桁JANを特定できませんでした"}
+    if jan in exclude_jans:
+        return {"jan": "", "reason": "既存JANと重複しました"}
+    return {
+        "jan": jan,
+        "product_name": str(parsed.get("product_name") or "").strip(),
+        "size_hint": str(parsed.get("size_hint") or "").strip(),
+        "source_urls": [u for u in (parsed.get("source_urls") or []) if _http_url(str(u))][:3],
+        "reason": str(parsed.get("reason") or "").strip(),
+    }
+
+
+def _generate_copy_with_grounding(shop_name, maker_name, jan, raw_description, allowed_tags, existing_a8=""):
+    prompt = f"""あなたはペットフード比較サイトの編集担当です。
+Google検索連携を使って公式情報を確認し、薬機法・景表法に配慮した50〜70字の説明文とタグを作ってください。
+
+【商品名】{shop_name}
+【メーカー】{maker_name or "不明"}
+【JAN】{jan}
+【楽天説明文】{(raw_description or "")[:500] or "なし"}
+【既存公式URL】{existing_a8 or "なし"}
+【許可タグ】{" ".join(sorted(allowed_tags))}
+
+ルール:
+- 効果効能を断定しない
+- 誇張・比較優良・治療表現を書かない
+- 公式情報にない内容を追加しない
+
+JSONのみ:
+{{
+  "official_name":"",
+  "safe_desc_ja":"",
+  "tags":[],
+  "source_urls":[],
+  "needs_review":false,
+  "review_reason":""
+}}"""
+    parsed, error = _gemini_json(prompt, use_grounding=True)
+    if not parsed:
+        return None, error
+    safe_desc = str(parsed.get("safe_desc_ja") or "").strip()
+    if safe_desc and not (50 <= len(safe_desc) <= 70):
+        safe_desc = safe_desc[:70].strip()
+    return {
+        "official_name": str(parsed.get("official_name") or "").strip(),
+        "safe_desc_ja": safe_desc,
+        "tags": _ordered_allowed_tags(parsed.get("tags"), allowed_tags),
+        "source_urls": [u for u in (parsed.get("source_urls") or []) if _http_url(str(u))][:3],
+        "needs_review": bool(parsed.get("needs_review", False)),
+        "review_reason": str(parsed.get("review_reason") or "").strip(),
+    }, ""
 
 
 # ─────────────────────────────────────────────
@@ -947,84 +1007,6 @@ def assign_tags_from_facts(badges, paragraph, description, allowed_tags):
     return ordered, notes
 
 
-def generate_description_via_gemini(product_name, maker_name, facts, jan):
-    """
-    公式ページから抜いた事実だけを渡し、説明文を1回書く。
-    戻り値は (説明文または空文字, 理由)。通信失敗のときは (None, 理由)。
-    429 と 503 のときだけ、間を置いて同じ内容を送り直す。
-    """
-    if not GEMINI_API_KEY or not (facts or "").strip():
-        return None, "Geminiまたは事実がありません"
-
-    model_name = "gemini-2.5-flash"
-    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-    prompt = f"""あなたはペットフード比較サイトのデータ作成アシスタントです。
-次の事実だけを使って、50〜70字の説明文を1つ書いてください。
-
-【商品名】{product_name}
-【メーカー】{maker_name or "不明"}
-【JANコード】{jan}
-【事実】
-{facts[:900]}
-
-【ルール】
-- 学習済みの知識やブランドの傾向で、原材料・効果・対象を補わない
-- 事実に無い効果、宣伝、誇張は書かない
-- 産地、First Class、高品質、毎日の食事、圧倒的な肉量、膀胱炎、腎臓病、健康寿命は書かない
-- 公式の言い回しは写さず、原料と誰向けかを自分の文で書く
-- 例: 放し飼いの鶏と七面鳥、天然魚、平飼い卵を使用。穀物不使用で、成長期の子犬に新鮮な動物性たんぱく質を届けます。
-
-説明や前置き、Markdownのコードブロックは付けず、次のJSONだけを返してください。
-{{"description": "", "needs_review": false, "review_reason": ""}}"""
-
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    headers = {"Content-Type": "application/json"}
-
-    for attempt in range(3):
-        try:
-            resp = requests.post(api_url, json=payload, headers=headers, timeout=45)
-        except Exception as e:
-            print(f"  ⚠️ Gemini API エラー: {e}")
-            if attempt < 2:
-                print("  ⏳ 12秒待って説明文だけ送り直します")
-                time.sleep(12)
-                continue
-            return None, "Geminiへの通信に失敗しました"
-        if resp.status_code in (429, 500, 503) and attempt < 2:
-            print(f"  ⚠️ Gemini API エラー {resp.status_code}")
-            print("  ⏳ 12秒待って説明文だけ送り直します")
-            time.sleep(12)
-            continue
-        if resp.status_code != 200:
-            print(f"  ⚠️ Gemini API エラー {resp.status_code}: {resp.text[:120]}")
-            return None, f"Gemini API エラー {resp.status_code}"
-        try:
-            res_data = resp.json()
-            text = res_data["candidates"][0]["content"]["parts"][0]["text"]
-            cleaned = text.replace("```json", "").replace("```", "").strip()
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start == -1 or end <= start:
-                print(f"  ⚠️ Gemini応答がJSON形式ではありません: {cleaned[:80]}...")
-                return None, "Geminiの応答がJSONではありません"
-            parsed = json.loads(cleaned[start:end + 1])
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as e:
-            print(f"  ⚠️ Gemini応答のJSON解析に失敗: {e}")
-            return None, "Geminiの応答を読めませんでした"
-        time.sleep(2)
-        desc = str(parsed.get("description") or "").strip()
-        reason = str(parsed.get("review_reason") or "").strip()
-        needs_review_raw = parsed.get("needs_review", False)
-        if isinstance(needs_review_raw, bool):
-            needs_review = needs_review_raw
-        else:
-            needs_review = str(needs_review_raw).strip().lower() in ("true", "1", "yes")
-        if needs_review:
-            return "", reason or "説明文の根拠が不足しています"
-        return desc, ""
-    return None, "Geminiが混み合っているため説明文を取れませんでした"
-
-
 def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row):
     """
     楽天の商品名から公式ページを開き、正式な商品名と説明文とタグを決める。
@@ -1037,62 +1019,70 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
     existing_desc = (existing_row.get("desc") or "").strip()
     if existing_desc == "#":
         existing_desc = ""
-    pages = []
-    if not (raw_description or "").strip():
-        pages = gather_official_pages(shop_name, existing_a8)
-    page = None
+
     official_url = ""
-    if _http_url(existing_a8) and pages:
-        page = pages[0]
-    elif pages:
-        page = choose_official_page(pages, shop_name)
-        if page:
-            official_url = page["url"]
-            print(f"    ✅ 公式URL: {official_url[:70]}")
-        else:
-            notes.append("公式の商品ページを特定できませんでした")
-    elif not (raw_description or "").strip():
-        notes.append("公式ページも楽天の説明もありません")
-
-    badges, paragraph = ("", "")
-    if page:
-        badges, paragraph = split_page_facts(page.get("text") or "")
-    elif (raw_description or "").strip():
-        paragraph = (raw_description or "").strip()[:500]
-        notes.append("公式ページが無いため、楽天の説明だけを根拠にします")
-
-    display_name = official_display_name(page.get("text") if page else "", shop_name) or shop_name
-    facts = " ".join(part for part in (badges, paragraph) if part).strip()
+    display_name = shop_name
     write_desc = False
     description = ""
-    if facts and GEMINI_API_KEY:
-        print("  🤖 Geminiで説明文を生成中...")
-        generated, reason = generate_description_via_gemini(display_name, maker_name, facts, jan)
-        if generated:
-            description = generated
-            write_desc = True
-            print(f"    ✅ 説明文生成: {generated[:40]}...")
-            if not (50 <= len(generated) <= 70):
-                notes.append(f"説明文が{len(generated)}字です（目安は50〜70字）")
-        elif generated is None:
-            notes.append(reason or "Geminiが説明文を返せませんでした。既存の説明文を残します")
-        else:
-            notes.append((reason or "説明文の根拠が不足しています") + "。既存の説明文を残します")
-    elif not GEMINI_API_KEY:
-        notes.append("Geminiが未設定のため、説明文は既存のままです")
 
-    tag_desc = description if write_desc else existing_desc
-    write_tags = bool(badges or paragraph)
     tags = ""
-    if write_tags:
-        tag_list, tag_notes = assign_tags_from_facts(badges, paragraph, tag_desc, allowed_tags)
-        notes.extend(tag_notes)
-        if tag_list:
-            tags = " ".join(tag_list)
-            print(f"    🏷️ タグ: {tags}")
+    write_tags = False
+    if GEMINI_API_KEY:
+        print("  🤖 Gemini+Google検索連携で公式情報を検索中...")
+        copy_data, reason = _generate_copy_with_grounding(
+            shop_name,
+            maker_name,
+            jan,
+            raw_description,
+            allowed_tags,
+            existing_a8=existing_a8,
+        )
+        if copy_data:
+            if copy_data.get("official_name"):
+                display_name = copy_data["official_name"]
+            source_urls = copy_data.get("source_urls") or []
+            for url in source_urls:
+                if not is_mall_url(url):
+                    official_url = url
+                    break
+            if not official_url and _http_url(existing_a8):
+                official_url = _http_url(existing_a8)
+
+            description = copy_data.get("safe_desc_ja") or ""
+            if description:
+                description = description.strip()
+                if len(description) > 70:
+                    description = description[:70].strip()
+            if description:
+                if len(description) < 50:
+                    notes.append(f"説明文が{len(description)}字です（目安は50〜70字）")
+                else:
+                    print(f"    ✅ 説明文生成: {description[:40]}...")
+            if description:
+                write_desc = True
+            else:
+                notes.append("説明文を確定できませんでした。既存の説明文を残します")
+
+            tag_list = copy_data.get("tags") or []
+            tag_list = align_species_tags(tag_list, f"{display_name} {description}")
+            tag_list = [tag for tag in tag_list if tag in allowed_tags]
+            if tag_list:
+                tags = " ".join(tag_list)
+                write_tags = True
+                print(f"    🏷️ タグ: {tags}")
+            else:
+                notes.append("タグを確定できませんでした。既存のタグを残します")
+
+            if copy_data.get("needs_review"):
+                notes.append(copy_data.get("review_reason") or "根拠が弱いため要確認です")
         else:
-            notes.append("タグを確定できませんでした。既存のタグを残します")
-            write_tags = False
+            notes.append((reason or "Geminiが公式情報を返せませんでした") + "。既存の説明文とタグを残します")
+    elif not GEMINI_API_KEY:
+        notes.append("Geminiが未設定のため、説明文とタグは既存のままです")
+
+    if not write_desc and existing_desc:
+        description = existing_desc
+        write_desc = False
     return {
         "name": display_name,
         "desc": description,
@@ -1273,10 +1263,7 @@ def main(jan_list_path, img_only=False):
         print(f"🔑 Gemini API: 設定済み（説明文だけ自動生成。タグはプログラムが判定）")
     else:
         print(f"⚠️ Gemini API: 未設定（説明文は自動生成されません。商品名のみで行きます）")
-    if TAVILY_API_KEY:
-        print(f"🔑 Tavily API: 設定済み（楽天に説明が無い商品の公式ページ検索）")
-    else:
-        print(f"⚠️ Tavily API: 未設定（公式ページは検索しません）")
+    print("🔎 公式情報探索: Gemini Google検索連携を使用")
 
     # 各種データ読み込み
     rules_map = load_rules_map()

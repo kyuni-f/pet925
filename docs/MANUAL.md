@@ -178,9 +178,9 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 2. 名前は取れたが画像が無い場合、**画像だけ** Item Search → 容量違いの兄弟SKU → Yahoo の順で補完する（商品名はカタログのまま）。
 3. 製品そのものが取れなければ **楽天 Item Search API**（画像ありの出品を最大10件見て `r.r10s.jp`、次に `data/image_shops.csv` の上から順のショップを優先）。
 4. それでも失敗したら **Yahoo!ショッピング API**（画像にショップロゴが入ることがある）。
-5. 楽天の商品説明が無く、`a8` も未設定で `TAVILY_API_KEY` があるときは、容量を外した商品名に「公式」を足して Tavily の基本検索を1回行う。JANは検索語に入れない。モールを除いたページを Python が開き、メーカーの商品ページだと確定した URL だけを `a8` に入れる。`a8` がすでにあれば、その URL だけを開いて検索はしない。
-6. 公式ページの見出しを商品名にする。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
-7. `.env` に `GEMINI_API_KEY` があれば、表示行と説明の1段落だけを渡して説明文を1回書く。タグは Gemini に選ばせず、表示行と、説明文のうちページにも書いてある語からプログラムが決める。年齢や犬猫の表示が食い違うときは、そのタグを空にして `collect_review.txt` に出す。Gemini が失敗した行は、既存の説明文とタグを残す。`--img-only` ではこの段をスキップする。
+5. 楽天の商品説明が無い、または情報が薄いときは、`GEMINI_API_KEY` の **Google検索連携**で公式情報を検索する。メーカー公式・公式販売ページを優先し、モール情報だけの根拠には寄せない。
+6. 公式情報をもとに、50〜70字の安全な説明文（薬機法・景表法に配慮）と、`tags.csv` にあるキーだけのタグを生成する。根拠不足や不一致は `collect_review.txt` に出す。
+7. 公式情報から商品名が取れれば `name` に反映する。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
 8. メーカー名が取れたら `brand` 列にそのまま入れる。取れなければ空欄。
 9. `data/products.csv` に **新規追加**、または **既存 JAN の一部列を更新**する。最後に JAN 順へ並べ替えて保存する。要確認は `collect_review.txt` に書く。
 
@@ -205,7 +205,7 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 自動の商品名・タグ・ブランドは完璧ではありません。`pet925_master.ods` の `products` シートか `products.csv` で直してから公開してください。
 
-公式商品ページ（`a8`）は、楽天に説明が無く `TAVILY_API_KEY` があるときだけ自動で探します。メーカーのページだと確定できた URL だけを入れ、通販店や判断できないページは `#` のままにします。すでに入っている `a8` は上書きしません。
+公式商品ページ（`a8`）は、Gemini の Google検索連携で得た候補から採用します。メーカーページと判断できる URL を優先し、既に入っている `a8` は上書きしません。
 
 ---
 
@@ -218,12 +218,33 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 1. `name_list.csv` の「ブランド名＋商品名」で **楽天 Product Search API (v2)** を1回検索する。JAN では検索しない。
 2. メーカーが一致し、容量を外した名前が近いヒットだけ残す。先頭の1件は採用しない。`犬・ドッグ` と `猫・キャット` は容量違いを同じ商品とみなすときだけ外す。
 3. 残った中でグラム数が一番小さい製品を選ぶ。その `productCode` を JAN、同じ応答の画像 URL を `img` にする。
-4. 画像が空のときだけ、§3 と同じ画像補完（Item Search → 兄弟SKU → Yahoo）を使う。
-5. 公式ページ、説明文、タグは §3 の 5〜7 と同じ関数に渡す。`brand` 列は、リストに書いたブランド名を入れる。
-6. `data/products.csv` に新規追加、または既存 JAN を §3 と同じ列だけ更新する。要確認は `name_collect_review.txt` に書く。
-7. ブラウザの確認ページを開く。同じ JAN、同じ商品名、見送りを並べる。「CSVに反映」は `name` / `brand` / `tags` / `desc` / `size` だけを、その JAN の行へ書く。
+4. 楽天で確定できない（ヒット不足・容量判定不可）ときは、Gemini の Google検索連携で「単品最小容量の13桁JAN」を探し、その JAN を楽天APIで再照会して画像と価格を取る。
+5. 画像が空のときだけ、§3 と同じ画像補完（Item Search → 兄弟SKU → Yahoo）を使う。
+6. 公式ページ、説明文、タグは §3 の 5〜7 と同じ関数に渡す。`brand` 列は、リストに書いたブランド名を入れる。
+7. `data/products.csv` に新規追加、または既存 JAN を §3 と同じ列だけ更新する。要確認は `name_collect_review.txt` に書く。
+8. ブラウザの確認ページを開く。同じ JAN、同じ商品名、見送りを並べる。「CSVに反映」は `name` / `brand` / `tags` / `desc` / `size` だけを、その JAN の行へ書く。
 
 `npm run collect:names` はビルドしません。サイトに出すときは、確認ページを閉じたあと `npm run build` です。
+
+---
+
+## 3B. テーマからの自動収集（GitHub自動運用）
+
+1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 10件`）。
+2. ローカルで試すときは `npm run discover:auto` を実行する。
+   - Gemini Google検索連携で候補商品を探す
+   - 既存の `data/products.csv` にある商品名/JANは除外する
+   - 各候補の「単品最小容量13桁JAN」を特定し、`data/jan_list.csv` に出す
+3. そのまま `python3 auto_collect_all.py data/jan_list.csv` を実行すると、楽天APIで画像・価格を取り込んで `products.csv` を更新する。
+4. `python3 csv_to_json.py` で公開用JSONを更新する。
+
+GitHubでは `.github/workflows/auto_discover_publish.yml` が次を自動実行します。
+
+- `data/theme_list.txt` が更新された push:
+  - `auto_discover.py -> auto_collect_all.py data/jan_list.csv -> csv_to_json.py`
+  - 処理後に `data/theme_list.txt` を空にして自動コミット
+- `data/products.csv` が更新された push:
+  - `csv_to_json.py` のみ実行して公開データを更新
 
 ---
 
@@ -441,8 +462,7 @@ npm run check:links
 | `RAKUTEN_APP_ID` | JAN 収集と商品名収集（必須） |
 | `RAKUTEN_ACCESS_KEY` | JAN 収集と商品名収集（必須） |
 | `YAHOO_CLIENT_ID` | 楽天が失敗したとき、または商品名収集でカタログ画像が空のときのフォールバック |
-| `GEMINI_API_KEY` | 説明文の自動生成（`collect:all`、`collect:names`、`desc:helper`）。Google AI Studio で発行 |
-| `TAVILY_API_KEY` | 楽天に説明が無い商品の公式ページ検索（`collect:all` と `collect:names`）。[Tavily](https://www.tavily.com/) の無料 Researcher プランで発行。基本検索だけを使い、本文の抽出機能は使わない |
+| `GEMINI_API_KEY` | Google検索連携つきの説明文・タグ生成、商品名起点の最小容量JAN探索、`auto_discover.py` のテーマ収集（`collect:all`、`collect:names`、`discover:auto`、`desc:helper`） |
 | `FORMSPREE_FORM_ID` | 利用規約モーダルの問い合わせフォーム。`https://formspree.io/f/` の後ろのID。宛先メールは Formspree 側に置く |
 
 問い合わせ文面そのものは `index.html` のモーダル内です。提携状況や免責を変えるときはそこを直接編集します。
