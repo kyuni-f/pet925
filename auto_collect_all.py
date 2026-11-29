@@ -88,6 +88,20 @@ GEMINI_MODEL = "gemini-2.5-flash"
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
 PAGE_TEXT_LIMIT = 12000
+GEMINI_RETRY_WAIT_SECONDS = 4
+GEMINI_JSON_CACHE = {}
+DESC_BANNED_TERMS = (
+    "膀胱炎",
+    "腎臓病",
+    "健康寿命",
+    "治療",
+    "完治",
+    "必ず",
+    "絶対",
+    "圧倒的",
+    "高品質",
+    "first class",
+)
 # モール・SNS・百科。公式判定から外すだけで、メーカーのドメインは先に登録しない。
 MALL_HOST_SUFFIXES = (
     "rakuten.co.jp",
@@ -719,6 +733,9 @@ def _extract_first_json(text):
 def _gemini_json(prompt, use_grounding=False, retries=2):
     if not GEMINI_API_KEY:
         return None, "GEMINI_API_KEY が未設定です"
+    cache_key = f"{'g' if use_grounding else 'n'}:{hash(prompt)}"
+    if cache_key in GEMINI_JSON_CACHE:
+        return GEMINI_JSON_CACHE[cache_key]
     api_url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
@@ -734,24 +751,36 @@ def _gemini_json(prompt, use_grounding=False, retries=2):
             resp = requests.post(api_url, json=payload, timeout=45)
         except Exception as e:
             if attempt < retries:
-                time.sleep(8)
+                time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                 continue
-            return None, f"Gemini通信エラー: {e}"
+            result = (None, f"Gemini通信エラー: {e}")
+            GEMINI_JSON_CACHE[cache_key] = result
+            return result
         if resp.status_code in (429, 500, 503) and attempt < retries:
-            time.sleep(8)
+            time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
             continue
         if resp.status_code != 200:
-            return None, f"Gemini API エラー {resp.status_code}"
+            result = (None, f"Gemini API エラー {resp.status_code}")
+            GEMINI_JSON_CACHE[cache_key] = result
+            return result
         try:
             data = resp.json()
             text = data["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError, ValueError):
-            return None, "Gemini応答を読めませんでした"
+            result = (None, "Gemini応答を読めませんでした")
+            GEMINI_JSON_CACHE[cache_key] = result
+            return result
         parsed = _extract_first_json(text)
         if not parsed:
-            return None, "Gemini応答がJSON形式ではありません"
-        return parsed, ""
-    return None, "Geminiが応答しませんでした"
+            result = (None, "Gemini応答がJSON形式ではありません")
+            GEMINI_JSON_CACHE[cache_key] = result
+            return result
+        result = (parsed, "")
+        GEMINI_JSON_CACHE[cache_key] = result
+        return result
+    result = (None, "Geminiが応答しませんでした")
+    GEMINI_JSON_CACHE[cache_key] = result
+    return result
 
 
 def _ordered_allowed_tags(raw_tags, allowed_tags):
@@ -766,6 +795,38 @@ def _ordered_allowed_tags(raw_tags, allowed_tags):
         if key in found and key not in ordered:
             ordered.append(key)
     return ordered
+
+
+def _name_similarity_for_validation(query_name, candidate_name):
+    left = normalize_text(WEIGHT_RE.sub(" ", query_name or ""))
+    right = normalize_text(WEIGHT_RE.sub(" ", candidate_name or ""))
+    if not left or not right:
+        return 0.0
+    return SequenceMatcher(None, left, right).ratio()
+
+
+def validate_jan_with_rakuten(brand, query_name, jan, min_ratio=0.62):
+    """Geminiが特定したJANを楽天再照会し、ブランド/商品名が近いかを検証する。"""
+    prod = fetch_product_search_v2(jan)
+    if not prod or not prod.get("name"):
+        return None, "楽天でJANを再照会できませんでした"
+    candidate_name = prod.get("name") or ""
+    brand_blob = normalize_text(
+        " ".join(
+            [
+                str(prod.get("makerName") or ""),
+                str(prod.get("brandName") or ""),
+                candidate_name,
+            ]
+        )
+    )
+    want_brand = normalize_text(brand or "")
+    if want_brand and want_brand not in brand_blob:
+        return None, "ブランド一致が確認できませんでした"
+    ratio = _name_similarity_for_validation(query_name, candidate_name)
+    if ratio < min_ratio:
+        return None, f"商品名の一致度が低いです ({ratio:.2f})"
+    return prod, ""
 
 
 def find_smallest_jan_with_gemini_grounding(brand, name, exclude_jans=None, exclude_names=None):
@@ -790,9 +851,12 @@ Google検索連携を使い、次の商品条件に一致する単品商品の�
         return {"jan": "", "reason": "13桁JANを特定できませんでした"}
     if jan in exclude_jans:
         return {"jan": "", "reason": "既存JANと重複しました"}
+    verified, verify_reason = validate_jan_with_rakuten(brand, name, jan)
+    if not verified:
+        return {"jan": "", "reason": f"JAN検証に失敗: {verify_reason}"}
     return {
         "jan": jan,
-        "product_name": str(parsed.get("product_name") or "").strip(),
+        "product_name": str(verified.get("name") or parsed.get("product_name") or "").strip(),
         "size_hint": str(parsed.get("size_hint") or "").strip(),
         "source_urls": [u for u in (parsed.get("source_urls") or []) if _http_url(str(u))][:3],
         "reason": str(parsed.get("reason") or "").strip(),
@@ -1054,8 +1118,14 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
                 if len(description) > 70:
                     description = description[:70].strip()
             if description:
-                if len(description) < 50:
-                    notes.append(f"説明文が{len(description)}字です（目安は50〜70字）")
+                lowered = description.lower()
+                banned = [term for term in DESC_BANNED_TERMS if term in lowered]
+                if banned:
+                    notes.append("禁止語が含まれるため説明文を採用しません: " + ", ".join(banned))
+                    description = ""
+                elif not (50 <= len(description) <= 70):
+                    notes.append(f"説明文が{len(description)}字のため採用しません（目安は50〜70字）")
+                    description = ""
                 else:
                     print(f"    ✅ 説明文生成: {description[:40]}...")
             if description:
