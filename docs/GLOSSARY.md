@@ -36,6 +36,7 @@ npm test               # テスト実行
 npm run collect:all    # JANコードから商品データを自動収集してビルドまで
 npm run collect:names  # ブランドと商品名から収集し、確認ページで直して CSV に戻す
 npm run collect:img    # 既存商品の画像URLだけ取り直す（名前・説明は触らない）
+npm run discover:auto  # テーマ一覧から未登録商品の最小容量JANを自動発見して data/jan_list.csv を作る
 npm run desc:helper    # 既存商品の説明文だけを作り直す（ブラウザで商品名を貼る）
 npm run check:links    # 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
 ```
@@ -54,6 +55,7 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `csv_to_json.py` | ビルド本体。CSV → JSON、検品。画像は取らない。 |
 | `auto_collect_all.py` | JANから画像と商品名を取り、公式ページをもとに説明文とタグを付けて `products.csv` を更新する。 |
 | `collect_from_names.py` | ブランドと商品名から収集する。楽天検索は1商品1回。終わると確認ページが開く。 |
+| `auto_discover.py` | `data/theme_list.txt` からテーマを読み、GeminiのGoogle検索連携で未登録商品の最小容量JANを探して `data/jan_list.csv` へ出す。 |
 | `check_links.py` | `img` と `a8` の URL が生きているか確認する。ビルドには使わない。CSV は書き換えない。 |
 | `build_report.html` | `npm run build` のたびに上書きされる確認用レポート。データ不備・必須タグ欠け・タグの矛盾・商品名からの硬い一致・お悩みタグなし（aliases.csv の当たり付き）を色分けして表示。JAN形式などはターミナル。説明文の単語ではタグを提案しない。`products.csv`/ODS は書き換えない。Git管理外（`.gitignore`）。ブラウザで開く。 |
 | `check_links_report.html` | `npm run check:links` のたびに上書きされる確認用レポート。切れ・要確認をJAN/商品名付きの表で表示。Git管理外（`.gitignore`）。ブラウザで開く。 |
@@ -62,7 +64,9 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `docs/AI_INSTRUCTIONS.md` | Gemini 用の品質ルール。16列 CSV 用と、§9 の説明専用ルールがある。 |
 | `pet_utils.py` | Python 側の共通道具（正規化、`.env` 読み込み）。`common.js` の Python 版。`check_links.py` からも読む。 |
 | `jan_list.csv` | 「今回集めたい JAN」の入力リスト。実行後は空にならない。既存 JAN の再実行は名前・画像・説明などを上書きする。 |
+| `data/jan_list.csv` | テーマ収集（`auto_discover.py`）の出力先。`auto_collect_all.py` の入力にそのまま渡す。 |
 | `name_list.csv` | 商品名収集の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない。 |
+| `data/theme_list.txt` | テーマ収集の入力。1行に1テーマ（例: `猫 腎臓ケア フード 10件`）。 |
 | `name_collect_review.txt` | 商品名収集の要確認メモ。見送りや同じ JAN・同じ商品名の理由。実行のたびに上書き。Git管理外。直す場所は確認ページ。 |
 | `collect_review.txt` | JAN収集の要確認メモ。公式ページを特定できない、年齢や犬猫の表示が食い違う、Geminiが失敗した、など。実行のたびに上書き。Git管理外。直す場所は `products.csv`。 |
 | `data/comments.csv` | 検索結果上部の店員コメント（PC/スマホ共通）。`animal` / `cond` / `keyword`。セル内改行はダブルクォートで囲むと画面でも改行。本文の型は「説明 → ポイント → 注意点 → 当サイトは」。 |
