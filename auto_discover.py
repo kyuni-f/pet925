@@ -97,7 +97,11 @@ Google検索連携を使い、次のテーマに合う日本国内で流通す�
     {{"brand":"","name":"","jan":""}}
   ]
 }}"""
-    parsed, error = _gemini_json(prompt, use_grounding=True)
+    parsed, error = _gemini_json(
+        prompt,
+        use_grounding=True,
+        fallback_without_grounding=True,
+    )
     if not parsed:
         return [], error or "Gemini応答を読めませんでした"
     items = []

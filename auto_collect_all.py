@@ -87,10 +87,10 @@ YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
 GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_FALLBACK_MODELS = (
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
 )
+GEMINI_MAX_FALLBACK_MODELS = 3
 GEMINI_COPY_BATCH_SIZE = 5
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
@@ -976,12 +976,19 @@ def _candidate_gemini_models(include_discovered=False):
     return models
 
 
-def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=False):
+def _gemini_json(
+    prompt,
+    use_grounding=False,
+    retries=1,
+    with_grounding_chunks=False,
+    fallback_without_grounding=False,
+):
     global _LAST_GEMINI_CALL_AT
     if not GEMINI_API_KEY:
         err = "GEMINI_API_KEY が未設定です"
         return (None, err, []) if with_grounding_chunks else (None, err)
-    cache_key = f"{'g' if use_grounding else 'n'}:{hash(prompt)}"
+    grounding_flag = bool(use_grounding)
+    cache_key = f"{'g' if grounding_flag else 'n'}:{hash(prompt)}"
     if cache_key in GEMINI_JSON_CACHE:
         cached = GEMINI_JSON_CACHE[cache_key]
         return cached if with_grounding_chunks else (cached[0], cached[1])
@@ -990,31 +997,33 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1},
     }
-    if use_grounding:
+    if grounding_flag:
         payload["tools"] = [{"google_search": {}}]
+
+    def _is_exhausted(m):
+        return (m, grounding_flag) in _EXHAUSTED_GEMINI_MODELS or m in _EXHAUSTED_GEMINI_MODELS
 
     last_err = "Geminiが応答しませんでした"
     tried_models = set()
-    queue = [m for m in _candidate_gemini_models(include_discovered=False) if m not in _EXHAUSTED_GEMINI_MODELS]
+    queue = [m for m in _candidate_gemini_models(include_discovered=False) if not _is_exhausted(m)]
     discovered_loaded = False
     if not queue:
-        queue = [m for m in _candidate_gemini_models(include_discovered=True) if m not in _EXHAUSTED_GEMINI_MODELS]
+        queue = [m for m in _candidate_gemini_models(include_discovered=True) if not _is_exhausted(m)]
         discovered_loaded = True
-    if not queue:
-        err = "利用可能なGeminiモデルがすべて上限に達しました"
-        return (None, err, []) if with_grounding_chunks else (None, err)
 
-    while queue:
+    while queue and len(tried_models) < GEMINI_MAX_FALLBACK_MODELS:
         model_name = queue.pop(0)
-        if model_name in tried_models or model_name in _EXHAUSTED_GEMINI_MODELS:
+        if model_name in tried_models or _is_exhausted(model_name):
             continue
+        is_first_model = len(tried_models) == 0
         tried_models.add(model_name)
         api_url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={GEMINI_API_KEY}"
         )
         need_fallback = False
-        for attempt in range(retries + 1):
+        model_retries = retries if is_first_model else 0
+        for attempt in range(model_retries + 1):
             elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
             if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
                 time.sleep(GEMINI_MIN_INTERVAL_SECONDS - elapsed)
@@ -1023,7 +1032,7 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
                 resp = requests.post(api_url, json=payload, timeout=45)
             except Exception as e:
                 last_err = f"Gemini通信エラー: {e}"
-                if attempt < retries:
+                if attempt < model_retries:
                     time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                     continue
                 break
@@ -1031,21 +1040,24 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
                 is_daily, summary = _inspect_gemini_429(resp)
                 last_err = f"Gemini API エラー 429 ({model_name}: {summary})"
                 if is_daily:
-                    _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                    _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
                     print(f"    ⚠️ Gemini 429 日次上限 ({model_name}: {summary}) → 別モデルへ切替")
                     need_fallback = True
                     break
-                if attempt < retries:
+                if attempt < model_retries:
                     wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
-                    print(f"    ⏳ Gemini 429 レート制限 ({model_name}: {summary}): {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{retries})")
+                    print(f"    ⏳ Gemini 429 レート制限 ({model_name}: {summary}): {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{model_retries})")
                     time.sleep(wait_sec)
                     continue
-                _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
                 print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
                 need_fallback = True
                 break
             if resp.status_code in (400, 404):
-                _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                if resp.status_code == 404:
+                    _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                else:
+                    _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
                 err_msg = ""
                 try:
                     err_msg = str(((resp.json() or {}).get("error") or {}).get("message") or "")[:120]
@@ -1055,7 +1067,7 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
                 print(f"    ⚠️ Geminiモデル未利用/非対応 ({model_name}: {resp.status_code}) → 別モデルへ切替")
                 need_fallback = True
                 break
-            if resp.status_code in (500, 503) and attempt < retries:
+            if resp.status_code in (500, 503) and attempt < model_retries:
                 last_err = f"Gemini API エラー {resp.status_code} ({model_name})"
                 time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                 continue
@@ -1073,7 +1085,7 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
             if not parsed:
                 last_err = "Gemini応答がJSON形式ではありません"
                 break
-            chunks = _extract_grounding_chunks(data) if use_grounding else []
+            chunks = _extract_grounding_chunks(data) if grounding_flag else []
             result = (parsed, "", chunks)
             GEMINI_JSON_CACHE[cache_key] = result
             return result if with_grounding_chunks else (parsed, "")
@@ -1082,15 +1094,24 @@ def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=F
             discovered_loaded = True
             discovered = _discover_available_gemini_models()
             if discovered:
-                # 実在が確認できたモデルを静的候補より優先して試す
                 prioritized = [
                     m for m in discovered
-                    if m not in tried_models and m not in _EXHAUSTED_GEMINI_MODELS
+                    if m not in tried_models and not _is_exhausted(m)
                 ]
                 for m in queue:
-                    if m not in prioritized and m not in tried_models and m not in _EXHAUSTED_GEMINI_MODELS:
+                    if m not in prioritized and m not in tried_models and not _is_exhausted(m):
                         prioritized.append(m)
                 queue = prioritized
+
+    if grounding_flag and fallback_without_grounding:
+        print("    ↪️ Google検索連携が上限のため、通常モード（検索なし）で再試行します")
+        return _gemini_json(
+            prompt,
+            use_grounding=False,
+            retries=retries,
+            with_grounding_chunks=with_grounding_chunks,
+            fallback_without_grounding=False,
+        )
     return (None, last_err, []) if with_grounding_chunks else (None, last_err)
 
 
@@ -1207,28 +1228,44 @@ JSONのみ:
   "needs_review":false,
   "review_reason":""
 }}"""
+    used_ungrounded_fallback = False
     parsed, error, grounding_chunks = _gemini_json(
         prompt,
         use_grounding=True,
         with_grounding_chunks=True,
     )
     if not parsed:
+        print("    ↪️ Google検索連携が上限のため、楽天情報ベース（検索なし）で説明文・タグを生成します")
+        parsed, error, grounding_chunks = _gemini_json(
+            prompt,
+            use_grounding=False,
+            with_grounding_chunks=True,
+        )
+        used_ungrounded_fallback = bool(parsed)
+    if not parsed:
         return None, error
     safe_desc = _trim_description(str(parsed.get("safe_desc_ja") or ""))
     direct_urls = []
-    if parsed.get("official_url"):
-        direct_urls.append(str(parsed.get("official_url")))
-    for u in parsed.get("source_urls") or []:
-        direct_urls.append(str(u))
-    official_url = _pick_official_url(direct_urls, grounding_chunks)
+    if not used_ungrounded_fallback:
+        if parsed.get("official_url"):
+            direct_urls.append(str(parsed.get("official_url")))
+        for u in parsed.get("source_urls") or []:
+            direct_urls.append(str(u))
+    official_url = "" if used_ungrounded_fallback else _pick_official_url(direct_urls, grounding_chunks)
+    review_reason = str(parsed.get("review_reason") or "").strip()
+    needs_review = bool(parsed.get("needs_review", False))
+    if used_ungrounded_fallback:
+        needs_review = True
+        if not review_reason:
+            review_reason = "Google検索連携の上限到達のため楽天情報ベースで生成（公式URL未取得）"
     return {
         "official_name": str(parsed.get("official_name") or "").strip(),
         "official_url": official_url,
         "safe_desc_ja": safe_desc,
         "tags": _ordered_allowed_tags(parsed.get("tags"), allowed_tags),
         "source_urls": [u for u in direct_urls if _http_url(u)][:3],
-        "needs_review": bool(parsed.get("needs_review", False)),
-        "review_reason": str(parsed.get("review_reason") or "").strip(),
+        "needs_review": needs_review,
+        "review_reason": review_reason,
     }, ""
 
 
@@ -1300,11 +1337,21 @@ JSONのみ:
     }}
   ]
 }}"""
+    used_ungrounded_fallback = False
     parsed, error, grounding_chunks = _gemini_json(
         prompt,
         use_grounding=True,
         with_grounding_chunks=True,
     )
+    if not parsed:
+        # Google検索連携が上限の場合は、楽天の商品名・メーカー・説明文ベースで通常生成へフォールバック
+        print("    ↪️ Google検索連携が上限のため、楽天情報ベース（検索なし）で説明文・タグを生成します")
+        parsed, error, grounding_chunks = _gemini_json(
+            prompt,
+            use_grounding=False,
+            with_grounding_chunks=True,
+        )
+        used_ungrounded_fallback = bool(parsed)
     if not parsed:
         return {}, error
 
@@ -1326,28 +1373,39 @@ JSONのみ:
             continue
         safe_desc = _trim_description(str(row.get("safe_desc_ja") or ""))
         direct_urls = []
-        if row.get("official_url"):
-            direct_urls.append(str(row.get("official_url")))
-        for u in row.get("source_urls") or []:
-            direct_urls.append(str(u))
+        if not used_ungrounded_fallback:
+            if row.get("official_url"):
+                direct_urls.append(str(row.get("official_url")))
+            for u in row.get("source_urls") or []:
+                direct_urls.append(str(u))
         scoped_chunks = (
-            grounding_chunks
-            if len(items) == 1
-            else _filter_chunks_for_product(
-                grounding_chunks,
-                item.get("shop_name") or "",
-                item.get("maker_name") or "",
+            []
+            if used_ungrounded_fallback
+            else (
+                grounding_chunks
+                if len(items) == 1
+                else _filter_chunks_for_product(
+                    grounding_chunks,
+                    item.get("shop_name") or "",
+                    item.get("maker_name") or "",
+                )
             )
         )
-        official_url = _pick_official_url(direct_urls, scoped_chunks)
+        official_url = "" if used_ungrounded_fallback else _pick_official_url(direct_urls, scoped_chunks)
+        review_reason = str(row.get("review_reason") or "").strip()
+        needs_review = bool(row.get("needs_review", False))
+        if used_ungrounded_fallback:
+            needs_review = True
+            if not review_reason:
+                review_reason = "Google検索連携の上限到達のため楽天情報ベースで生成（公式URL未取得）"
         results[jan] = {
             "official_name": str(row.get("official_name") or "").strip(),
             "official_url": official_url,
             "safe_desc_ja": safe_desc,
             "tags": _ordered_allowed_tags(row.get("tags"), allowed_tags),
             "source_urls": [u for u in direct_urls if _http_url(u)][:3],
-            "needs_review": bool(row.get("needs_review", False)),
-            "review_reason": str(row.get("review_reason") or "").strip(),
+            "needs_review": needs_review,
+            "review_reason": review_reason,
         }
     return results, ""
 
