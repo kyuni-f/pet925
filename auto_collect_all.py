@@ -85,7 +85,12 @@ RAKUTEN_ACCESS_KEY = get_env_value("RAKUTEN_ACCESS_KEY")
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
 GEMINI_MODEL = "gemini-2.5-flash"
-GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+GEMINI_FALLBACK_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+)
 GEMINI_COPY_BATCH_SIZE = 5
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
@@ -95,6 +100,7 @@ GEMINI_429_WAIT_SECONDS = 15
 GEMINI_MIN_INTERVAL_SECONDS = 6.5
 _LAST_GEMINI_CALL_AT = 0.0
 _EXHAUSTED_GEMINI_MODELS = set()
+_DISCOVERED_GEMINI_MODELS = None
 GEMINI_JSON_CACHE = {}
 DESC_MIN_LEN = 48
 DESC_MAX_LEN = 72
@@ -850,6 +856,85 @@ def _trim_description(text, max_len=DESC_MAX_LEN):
     return cleaned[:66].strip()
 
 
+_GEMINI_MODEL_EXCLUDE_TOKENS = (
+    "image",
+    "audio",
+    "tts",
+    "live",
+    "native",
+    "robotics",
+    "computer",
+    "embedding",
+    "customtools",
+    "thinking",
+    "vision",
+)
+
+
+def _gemini_model_sort_key(name):
+    low = (name or "").lower()
+    if low == "gemini-2.5-flash":
+        tier = 0
+    elif low.startswith("gemini-2.5-flash-lite"):
+        tier = 1
+    elif "flash-lite" in low and ("3." in low or "3-" in low):
+        tier = 2
+    elif "flash" in low and ("3." in low or "3-" in low):
+        tier = 3
+    elif low.startswith("gemini-2.5-flash"):
+        tier = 4
+    elif low.startswith("gemini-2.0-flash-lite"):
+        tier = 5
+    elif low.startswith("gemini-2.0-flash"):
+        tier = 6
+    elif "flash-lite" in low:
+        tier = 7
+    else:
+        tier = 8
+    is_exp = 1 if ("exp" in low or "preview" in low) else 0
+    return (tier, is_exp, low)
+
+
+def _discover_available_gemini_models():
+    """Gemini /v1beta/models を1回だけ照会し、利用可能な flash / lite モデル一覧を返す。"""
+    global _DISCOVERED_GEMINI_MODELS
+    if _DISCOVERED_GEMINI_MODELS is not None:
+        return list(_DISCOVERED_GEMINI_MODELS)
+    if not GEMINI_API_KEY:
+        _DISCOVERED_GEMINI_MODELS = []
+        return []
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}&pageSize=100"
+    found = []
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            for entry in data.get("models") or []:
+                if not isinstance(entry, dict):
+                    continue
+                methods = entry.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = str(entry.get("name") or "")
+                short = raw_name.split("/")[-1].strip()
+                low = short.lower()
+                if not low.startswith("gemini-"):
+                    continue
+                if "flash" not in low and "lite" not in low:
+                    continue
+                if any(tok in low for tok in _GEMINI_MODEL_EXCLUDE_TOKENS):
+                    continue
+                if short not in found:
+                    found.append(short)
+    except Exception:
+        found = []
+    found.sort(key=_gemini_model_sort_key)
+    _DISCOVERED_GEMINI_MODELS = found
+    if found:
+        print(f"    🔎 利用可能なGemini代替モデル候補: {', '.join(found[:6])}")
+    return list(found)
+
+
 def _inspect_gemini_429(resp):
     """429応答から日次上限かどうかと、ログ用の短い理由を返す。"""
     quota_ids = []
@@ -873,19 +958,25 @@ def _inspect_gemini_429(resp):
         marker in joined
         for marker in ("perday", "per_day", "daily", "rpd", "limit: 0")
     )
-    summary = ", ".join(quota_ids[:2]) if quota_ids else (message[:90] or "rate limit")
+    summary = ", ".join(quota_ids[:2]) if quota_ids else (message[:160] or "rate limit")
     return is_daily, summary
 
 
-def _candidate_gemini_models():
+def _candidate_gemini_models(include_discovered=False):
     models = []
-    for name in (GEMINI_MODEL,) + tuple(GEMINI_FALLBACK_MODELS):
+    if GEMINI_MODEL:
+        models.append(GEMINI_MODEL)
+    if include_discovered:
+        for name in _discover_available_gemini_models():
+            if name and name not in models:
+                models.append(name)
+    for name in GEMINI_FALLBACK_MODELS:
         if name and name not in models:
             models.append(name)
     return models
 
 
-def _gemini_json(prompt, use_grounding=False, retries=2, with_grounding_chunks=False):
+def _gemini_json(prompt, use_grounding=False, retries=1, with_grounding_chunks=False):
     global _LAST_GEMINI_CALL_AT
     if not GEMINI_API_KEY:
         err = "GEMINI_API_KEY が未設定です"
@@ -903,16 +994,26 @@ def _gemini_json(prompt, use_grounding=False, retries=2, with_grounding_chunks=F
         payload["tools"] = [{"google_search": {}}]
 
     last_err = "Geminiが応答しませんでした"
-    models = [m for m in _candidate_gemini_models() if m not in _EXHAUSTED_GEMINI_MODELS]
-    if not models:
+    tried_models = set()
+    queue = [m for m in _candidate_gemini_models(include_discovered=False) if m not in _EXHAUSTED_GEMINI_MODELS]
+    discovered_loaded = False
+    if not queue:
+        queue = [m for m in _candidate_gemini_models(include_discovered=True) if m not in _EXHAUSTED_GEMINI_MODELS]
+        discovered_loaded = True
+    if not queue:
         err = "利用可能なGeminiモデルがすべて上限に達しました"
         return (None, err, []) if with_grounding_chunks else (None, err)
 
-    for model_name in models:
+    while queue:
+        model_name = queue.pop(0)
+        if model_name in tried_models or model_name in _EXHAUSTED_GEMINI_MODELS:
+            continue
+        tried_models.add(model_name)
         api_url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={GEMINI_API_KEY}"
         )
+        need_fallback = False
         for attempt in range(retries + 1):
             elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
             if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
@@ -932,18 +1033,27 @@ def _gemini_json(prompt, use_grounding=False, retries=2, with_grounding_chunks=F
                 if is_daily:
                     _EXHAUSTED_GEMINI_MODELS.add(model_name)
                     print(f"    ⚠️ Gemini 429 日次上限 ({model_name}: {summary}) → 別モデルへ切替")
+                    need_fallback = True
                     break
                 if attempt < retries:
                     wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
                     print(f"    ⏳ Gemini 429 レート制限 ({model_name}: {summary}): {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{retries})")
                     time.sleep(wait_sec)
                     continue
-                print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
-                break
-            if resp.status_code == 404:
                 _EXHAUSTED_GEMINI_MODELS.add(model_name)
-                last_err = f"Gemini API エラー 404 ({model_name})"
-                print(f"    ⚠️ Geminiモデル未利用 ({model_name}) → 別モデルへ切替")
+                print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
+                need_fallback = True
+                break
+            if resp.status_code in (400, 404):
+                _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                err_msg = ""
+                try:
+                    err_msg = str(((resp.json() or {}).get("error") or {}).get("message") or "")[:120]
+                except Exception:
+                    err_msg = ""
+                last_err = f"Gemini API エラー {resp.status_code} ({model_name}{': ' + err_msg if err_msg else ''})"
+                print(f"    ⚠️ Geminiモデル未利用/非対応 ({model_name}: {resp.status_code}) → 別モデルへ切替")
+                need_fallback = True
                 break
             if resp.status_code in (500, 503) and attempt < retries:
                 last_err = f"Gemini API エラー {resp.status_code} ({model_name})"
@@ -967,6 +1077,20 @@ def _gemini_json(prompt, use_grounding=False, retries=2, with_grounding_chunks=F
             result = (parsed, "", chunks)
             GEMINI_JSON_CACHE[cache_key] = result
             return result if with_grounding_chunks else (parsed, "")
+
+        if need_fallback and not discovered_loaded:
+            discovered_loaded = True
+            discovered = _discover_available_gemini_models()
+            if discovered:
+                # 実在が確認できたモデルを静的候補より優先して試す
+                prioritized = [
+                    m for m in discovered
+                    if m not in tried_models and m not in _EXHAUSTED_GEMINI_MODELS
+                ]
+                for m in queue:
+                    if m not in prioritized and m not in tried_models and m not in _EXHAUSTED_GEMINI_MODELS:
+                        prioritized.append(m)
+                queue = prioritized
     return (None, last_err, []) if with_grounding_chunks else (None, last_err)
 
 
