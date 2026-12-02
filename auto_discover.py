@@ -7,21 +7,52 @@
 """
 
 import csv
-import json
 import os
+import re
 import time
-import requests
 
-from pet_utils import normalize_jan, normalize_text, get_env_value, load_dict_rows
-from auto_collect_all import find_smallest_jan_with_gemini_grounding
+from pet_utils import normalize_jan, normalize_text, load_dict_rows
+from auto_collect_all import (
+    WEIGHT_RE,
+    _gemini_json,
+    find_smallest_jan_with_gemini_grounding,
+    product_image_url,
+    validate_jan_with_rakuten,
+)
+from collect_from_names import (
+    catalog_name,
+    choose_smallest,
+    maker_matches,
+    product_jan,
+    search_by_keyword,
+    weight_grams,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 THEME_LIST = os.path.join(DATA_DIR, "theme_list.txt")
 PRODUCT_CSV = os.path.join(DATA_DIR, "products.csv")
 JAN_LIST = os.path.join(DATA_DIR, "jan_list.csv")
-GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
-GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_THEME_LIMIT = 10
+MAX_THEME_LIMIT = 20
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+_MULTI_PACK_RE = re.compile(r"(?:[×xX✕]\s*\d+|\d+\s*(?:個|袋|缶|本|箱|パック)セット|まとめ買い|ケース販売|セット)")
+_GENERIC_QUERY_TOKENS = {
+    "犬", "犬用", "ドッグ", "ドッグフード", "猫", "猫用", "キャット", "キャットフード",
+    "フード", "ドライ", "ドライフード", "ウェット", "食事療法食", "療法食", "総合栄養食",
+}
+
+
+def parse_theme_limit(theme, default=DEFAULT_THEME_LIMIT, max_limit=MAX_THEME_LIMIT):
+    text = (theme or "").translate(_FULLWIDTH_DIGITS)
+    match = re.search(r"(\d+)\s*(?:件|商品|個|つ|点)", text)
+    if not match:
+        return default
+    try:
+        value = int(match.group(1))
+    except ValueError:
+        return default
+    return max(1, min(value, max_limit))
 
 
 def load_themes(path):
@@ -50,24 +81,13 @@ def load_existing_products():
     return existing_jans, existing_names
 
 
-def _extract_first_json(text):
-    raw = (text or "").replace("```json", "").replace("```", "").strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        return json.loads(raw[start:end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-
-
-def discover_products_by_theme(theme, exclude_names):
-    if not GEMINI_API_KEY:
-        return [], "GEMINI_API_KEY が未設定です"
+def discover_products_by_theme(theme, exclude_names, target_count=DEFAULT_THEME_LIMIT):
+    candidate_limit = min(max(target_count * 2 + 4, 8), MAX_THEME_LIMIT)
     prompt = f"""あなたは日本国内のペットフード商品リサーチ担当です。
-Google検索連携を使い、次のテーマに合う商品を最大20件挙げてください。
+次のテーマに合う日本国内で流通する定番・人気商品を、楽天カタログ照合の予備候補も含めて必ず{candidate_limit}件前後挙げてください（最終的な採用目標は{target_count}件です。テーマ内に「3件」等の記載があっても候補リストは多めに{candidate_limit}件出力してください）。
 既存登録の商品名は候補から除外してください。
+name には容量（1kg、500g等）や「ドライ」「食事療法食」などの補足語を入れず、短いシリーズ名・商品名にしてください。
+各商品について、日本国内で流通する単品・最小容量（お試しサイズ）の13桁JANコードが検索で確認できた場合のみ jan に入れ、確認できない・不確かな場合は空文字 "" にしてください（推測・捏造は禁止）。
 
 【テーマ】{theme}
 【既存商品名（除外）】{", ".join(sorted(exclude_names)[:80]) or "なし"}
@@ -75,43 +95,162 @@ Google検索連携を使い、次のテーマに合う商品を最大20件挙げ
 出力はJSONのみ:
 {{
   "products":[
-    {{"brand":"","name":""}}
+    {{"brand":"","name":"","jan":""}}
   ]
 }}"""
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    parsed, error = _gemini_json(
+        prompt,
+        use_grounding=True,
+        fallback_without_grounding=True,
     )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.2},
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=45)
-    except Exception as e:
-        return [], f"Gemini通信エラー: {e}"
-    if resp.status_code != 200:
-        return [], f"Gemini API エラー {resp.status_code}"
-    try:
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError, ValueError):
-        return [], "Gemini応答を読めませんでした"
-    parsed = _extract_first_json(text)
     if not parsed:
-        return [], "Gemini応答がJSON形式ではありません"
+        return [], error or "Gemini応答を読めませんでした"
     items = []
     for row in parsed.get("products") or []:
         if not isinstance(row, dict):
             continue
         brand = str(row.get("brand") or "").strip()
         name = str(row.get("name") or "").strip()
+        jan = normalize_jan(row.get("jan") or "")
+        if not (jan.isdigit() and len(jan) == 13):
+            jan = ""
         if not name:
             continue
         if normalize_text(name) in exclude_names:
             continue
-        items.append({"brand": brand, "name": name})
+        items.append({"brand": brand, "name": name, "jan": jan})
+        if len(items) >= candidate_limit:
+            break
     return items, ""
+
+
+def _meaningful_name_tokens(name, brand=""):
+    cleaned = WEIGHT_RE.sub(" ", name or "")
+    norm_brand = normalize_text(brand)
+    tokens = []
+    for part in re.split(r"[\s　・/／\-‐―()（）【】\[\],、&＆]+", cleaned):
+        token = normalize_text(part)
+        if len(token) < 2 or token in _GENERIC_QUERY_TOKENS:
+            continue
+        if norm_brand and token == norm_brand:
+            continue
+        if token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def _build_rakuten_search_queries(brand, name):
+    """楽天 Product Search API の仕様（1文字語は400・多語ANDで0件になりやすい）に合わせて検索語を段階生成する。"""
+    brand = (brand or "").strip()
+    cleaned_name = WEIGHT_RE.sub(" ", name or "")
+    norm_brand = normalize_text(brand)
+
+    raw_parts = []
+    for part in re.split(r"[\s　()（）【】\[\],、]+", cleaned_name):
+        p = part.strip()
+        if len(p) < 2:
+            continue
+        norm_p = normalize_text(p)
+        if norm_p in _GENERIC_QUERY_TOKENS:
+            continue
+        if norm_brand and norm_p == norm_brand:
+            continue
+        if p not in raw_parts:
+            raw_parts.append(p)
+
+    queries = []
+
+    def _add(q):
+        q = re.sub(r"\s+", " ", (q or "").strip())
+        # 1文字トークンを除去して楽天400エラーを防ぐ
+        safe_tokens = [tok for tok in q.split(" ") if len(tok) >= 2]
+        if not safe_tokens:
+            return
+        safe_q = " ".join(safe_tokens)
+        if safe_q not in queries:
+            queries.append(safe_q)
+
+    if raw_parts:
+        _add(f"{brand} {' '.join(raw_parts[:3])}" if brand else " ".join(raw_parts[:3]))
+        if len(raw_parts) >= 2:
+            _add(f"{brand} {' '.join(raw_parts[:2])}" if brand else " ".join(raw_parts[:2]))
+            if brand and len(raw_parts[1]) >= 2:
+                _add(f"{brand} {raw_parts[1]}")
+        # 最も特徴的な長めの語句1〜2個で再検索
+        by_len = sorted(raw_parts, key=len, reverse=True)
+        if brand and by_len and len(by_len[0]) >= 3:
+            _add(f"{brand} {by_len[0]}")
+        elif len(by_len) >= 2:
+            _add(f"{by_len[0]} {by_len[1]}")
+    elif brand:
+        _add(brand)
+    return queries
+
+
+def find_smallest_jan_via_rakuten(brand, name):
+    """楽天 Product Search API だけで最小容量の13桁JANを探す（Gemini追加消費なし）。"""
+    brand = (brand or "").strip()
+    name = (name or "").strip()
+    norm_brand = normalize_text(brand)
+
+    queries = _build_rakuten_search_queries(brand, name)
+    products = []
+    last_err = ""
+    for qidx, keyword in enumerate(queries):
+        if qidx > 0:
+            time.sleep(1.2)
+        products, err = search_by_keyword(keyword)
+        if err:
+            last_err = err
+            continue
+        if products:
+            break
+    if not products:
+        return "", last_err or "楽天で見つかりませんでした"
+
+    picked, _reason, _ = choose_smallest(products, brand, name)
+    if picked:
+        jan = product_jan(picked)
+        if jan:
+            return jan, ""
+
+    # choose_smallest の厳格一致で見つからない場合は、ブランド一致＋語句一致で最小容量を選ぶ
+    tokens = _meaningful_name_tokens(name, brand)
+    stripped_query = normalize_text(WEIGHT_RE.sub(" ", name))
+    if norm_brand and stripped_query.startswith(norm_brand):
+        stripped_query = stripped_query[len(norm_brand):]
+
+    matched = []
+    for product in products:
+        pname = catalog_name(product)
+        if not pname:
+            continue
+        if brand and not maker_matches(product, brand, pname):
+            continue
+        jan = product_jan(product)
+        if not jan:
+            continue
+        norm_pname = normalize_text(pname)
+        is_match = False
+        if len(stripped_query) >= 4 and stripped_query in norm_pname:
+            is_match = True
+        elif tokens:
+            hits = [tok for tok in tokens if tok in norm_pname]
+            ratio = len(hits) / len(tokens)
+            if (ratio >= 0.5 and (len(hits) >= 2 or any(len(tok) >= 4 for tok in hits))) or any(len(tok) >= 5 for tok in hits):
+                is_match = True
+        if not is_match:
+            continue
+        grams = weight_grams(pname)
+        is_multi = 1 if _MULTI_PACK_RE.search(pname) else 0
+        has_img = 0 if product_image_url(product) else 1
+        sort_grams = grams if grams is not None else float("inf")
+        matched.append((is_multi, sort_grams, has_img, jan, pname))
+
+    if matched:
+        matched.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return matched[0][3], ""
+    return "", "楽天候補からJANを絞り込めませんでした"
 
 
 def write_jan_list(path, jans):
@@ -135,8 +274,9 @@ def main():
 
     print(f"テーマ {len(themes)}件を処理します")
     for idx, theme in enumerate(themes, start=1):
-        print(f"\n[{idx}/{len(themes)}] {theme}")
-        products, error = discover_products_by_theme(theme, candidate_names)
+        target_count = parse_theme_limit(theme)
+        print(f"\n[{idx}/{len(themes)}] {theme}（目標 {target_count}件）")
+        products, error = discover_products_by_theme(theme, candidate_names, target_count=target_count)
         if error:
             print(f"  ⚠️ {error}")
             continue
@@ -144,28 +284,65 @@ def main():
             print("  ⚠️ 候補商品が見つかりませんでした")
             continue
         print(f"  候補 {len(products)}件")
+        theme_added = 0
         for pidx, product in enumerate(products, start=1):
+            if theme_added >= target_count:
+                print(f"  🎯 目標 {target_count}件に達したため、このテーマを終了します")
+                break
+            if pidx > 1:
+                time.sleep(1.2)
             brand = product["brand"]
             name = product["name"]
+            hinted_jan = product.get("jan") or ""
             candidate_names.add(normalize_text(name))
             print(f"    - [{pidx}] {brand} / {name}")
-            found = find_smallest_jan_with_gemini_grounding(
-                brand,
-                name,
-                exclude_jans=seen_jans,
-                exclude_names=candidate_names,
-            )
-            jan = found.get("jan") or ""
+
+            jan = ""
+            via = ""
+            # 1) 初回リサーチで得たJANがあれば楽天で検証（Gemini追加消費なし）
+            if hinted_jan:
+                if hinted_jan in seen_jans:
+                    print(f"      ⏭️ 重複JANを除外: {hinted_jan}")
+                    continue
+                verified, _verify_err = validate_jan_with_rakuten(brand, name, hinted_jan)
+                if verified:
+                    jan = hinted_jan
+                    via = "初回JAN+楽天検証"
+
+            # 2) 楽天キーワード検索で最小容量JANを特定（Gemini追加消費なし）
             if not jan:
-                print(f"      ⚠️ JAN未特定: {found.get('reason') or '不明'}")
-                continue
+                rak_jan, rak_err = find_smallest_jan_via_rakuten(brand, name)
+                if rak_jan:
+                    if rak_jan in seen_jans:
+                        print(f"      ⏭️ 重複JANを除外: {rak_jan}")
+                        continue
+                    jan = rak_jan
+                    via = "楽天検索"
+                elif rak_err:
+                    print(f"      [楽天検索] {rak_err}")
+
+            # 3) 楽天だけで決まらない場合のみ Gemini Grounding にフォールバック
+            if not jan:
+                found = find_smallest_jan_with_gemini_grounding(
+                    brand,
+                    name,
+                    exclude_jans=seen_jans,
+                    exclude_names=candidate_names,
+                )
+                jan = found.get("jan") or ""
+                if not jan:
+                    print(f"      ⚠️ JAN未特定: {found.get('reason') or '不明'}")
+                    continue
+                via = "Gemini補完"
+
             if jan in seen_jans:
                 print(f"      ⏭️ 重複JANを除外: {jan}")
                 continue
             seen_jans.add(jan)
             found_jans.append(jan)
-            print(f"      ✅ JAN: {jan}")
-            time.sleep(1.5)
+            theme_added += 1
+            print(f"      ✅ JAN: {jan} ({via}, {theme_added}/{target_count})")
+            time.sleep(1.0)
 
     write_jan_list(JAN_LIST, found_jans)
     print(f"\n出力: {JAN_LIST} ({len(found_jans)}件)")

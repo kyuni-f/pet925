@@ -1,4 +1,4 @@
-const siteVersion = '20261202003901';
+const siteVersion = '20261202061524';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -153,6 +153,29 @@ const searchAliases = [
     }
 ];
 const FORMSPREE_FORM_ID = "";
+const popular_searches = [
+    {
+        "word": "心臓"
+    },
+    {
+        "word": "納豆菌"
+    },
+    {
+        "word": "メディコート"
+    },
+    {
+        "word": "涙やけ"
+    },
+    {
+        "word": "アレルギー"
+    },
+    {
+        "word": "グレインフリー"
+    },
+    {
+        "word": "シニア"
+    }
+];
 const image_shops = [
     {
         "shop": "higopet"
@@ -172,13 +195,10 @@ const image_shops = [
 ];
 const jan_list = [
     {
-        "8020245714250": "4580101261587"
+        "0052742595702": "0052742595603"
     },
     {
-        "8020245714250": "5701170823547"
-    },
-    {
-        "8020245714250": "3182550750325"
+        "0052742595702": "0052742048727"
     }
 ];
 const comments = [
@@ -320,28 +340,5 @@ const keyword_chips = [
     },
     {
         "keyword": "玄米"
-    }
-];
-const popular_searches = [
-    {
-        "word": "心臓"
-    },
-    {
-        "word": "納豆菌"
-    },
-    {
-        "word": "メディコート"
-    },
-    {
-        "word": "涙やけ"
-    },
-    {
-        "word": "アレルギー"
-    },
-    {
-        "word": "グレインフリー"
-    },
-    {
-        "word": "シニア"
     }
 ];

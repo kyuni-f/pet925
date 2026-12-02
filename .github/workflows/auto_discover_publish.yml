@@ -48,9 +48,13 @@ jobs:
         if: steps.changed.outputs.theme == 'true'
         run: |
           python3 auto_discover.py
-          python3 auto_collect_all.py data/jan_list.csv
-          python3 csv_to_json.py
-          : > data/theme_list.txt
+          if [ -s data/jan_list.csv ]; then
+            python3 auto_collect_all.py data/jan_list.csv
+            python3 csv_to_json.py
+            : > data/theme_list.txt
+          else
+            echo "新規JANが0件のため data/theme_list.txt は消去せず保持します。"
+          fi
 
       - name: Build JSON only
         if: steps.changed.outputs.products == 'true' && steps.changed.outputs.theme != 'true'
