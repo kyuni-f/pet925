@@ -93,8 +93,8 @@ GEMINI_429_WAIT_SECONDS = 15
 GEMINI_MIN_INTERVAL_SECONDS = 6.5
 _LAST_GEMINI_CALL_AT = 0.0
 GEMINI_JSON_CACHE = {}
-DESC_MIN_LEN = 45
-DESC_MAX_LEN = 75
+DESC_MIN_LEN = 48
+DESC_MAX_LEN = 72
 DESC_BANNED_TERMS = (
     "膀胱炎",
     "腎臓病",
@@ -844,7 +844,7 @@ def _trim_description(text, max_len=DESC_MAX_LEN):
     cut = clipped.rfind("。")
     if cut >= DESC_MIN_LEN - 1:
         return clipped[:cut + 1].strip()
-    return cleaned[:70].strip()
+    return cleaned[:66].strip()
 
 
 def _gemini_json(prompt, use_grounding=False, retries=3, with_grounding_chunks=False):
@@ -1002,7 +1002,7 @@ Google検索連携を使ってメーカー公式情報を確認し、薬機法�
 【許可タグ】{" ".join(sorted(allowed_tags))}
 
 ルール:
-- safe_desc_ja は必ず55〜65文字（50〜70文字以内）の日本語1〜2文にする
+- safe_desc_ja は60文字前後（55〜65文字を目安、48〜72文字以内）の日本語1〜2文にする
 - 効果効能の断定・誇張・比較優良・治療表現を書かない
 - 禁止語（絶対に使わない）: {banned_list}
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
