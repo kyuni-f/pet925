@@ -1,4 +1,4 @@
-const siteVersion = '20261202053658';
+const siteVersion = '20261202061524';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -191,6 +191,14 @@ const image_shops = [
     },
     {
         "shop": "auc-sakurasow"
+    }
+];
+const jan_list = [
+    {
+        "0052742595702": "0052742595603"
+    },
+    {
+        "0052742595702": "0052742048727"
     }
 ];
 const comments = [
