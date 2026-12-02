@@ -84,8 +84,9 @@ def load_existing_products():
 def discover_products_by_theme(theme, exclude_names, target_count=DEFAULT_THEME_LIMIT):
     candidate_limit = min(max(target_count * 2 + 4, 8), MAX_THEME_LIMIT)
     prompt = f"""あなたは日本国内のペットフード商品リサーチ担当です。
-Google検索連携を使い、次のテーマに合う日本国内で流通する定番・人気商品を最大{candidate_limit}件挙げてください（目標採用数は{target_count}件）。
+次のテーマに合う日本国内で流通する定番・人気商品を、楽天カタログ照合の予備候補も含めて必ず{candidate_limit}件前後挙げてください（最終的な採用目標は{target_count}件です。テーマ内に「3件」等の記載があっても候補リストは多めに{candidate_limit}件出力してください）。
 既存登録の商品名は候補から除外してください。
+name には容量（1kg、500g等）や「ドライ」「食事療法食」などの補足語を入れず、短いシリーズ名・商品名にしてください。
 各商品について、日本国内で流通する単品・最小容量（お試しサイズ）の13桁JANコードが検索で確認できた場合のみ jan に入れ、確認できない・不確かな場合は空文字 "" にしてください（推測・捏造は禁止）。
 
 【テーマ】{theme}
@@ -127,7 +128,7 @@ def _meaningful_name_tokens(name, brand=""):
     cleaned = WEIGHT_RE.sub(" ", name or "")
     norm_brand = normalize_text(brand)
     tokens = []
-    for part in re.split(r"[\s　・/／\-‐―()（）【】\[\],、]+", cleaned):
+    for part in re.split(r"[\s　・/／\-‐―()（）【】\[\],、&＆]+", cleaned):
         token = normalize_text(part)
         if len(token) < 2 or token in _GENERIC_QUERY_TOKENS:
             continue
@@ -138,22 +139,74 @@ def _meaningful_name_tokens(name, brand=""):
     return tokens
 
 
+def _build_rakuten_search_queries(brand, name):
+    """楽天 Product Search API の仕様（1文字語は400・多語ANDで0件になりやすい）に合わせて検索語を段階生成する。"""
+    brand = (brand or "").strip()
+    cleaned_name = WEIGHT_RE.sub(" ", name or "")
+    norm_brand = normalize_text(brand)
+
+    raw_parts = []
+    for part in re.split(r"[\s　()（）【】\[\],、]+", cleaned_name):
+        p = part.strip()
+        if len(p) < 2:
+            continue
+        norm_p = normalize_text(p)
+        if norm_p in _GENERIC_QUERY_TOKENS:
+            continue
+        if norm_brand and norm_p == norm_brand:
+            continue
+        if p not in raw_parts:
+            raw_parts.append(p)
+
+    queries = []
+
+    def _add(q):
+        q = re.sub(r"\s+", " ", (q or "").strip())
+        # 1文字トークンを除去して楽天400エラーを防ぐ
+        safe_tokens = [tok for tok in q.split(" ") if len(tok) >= 2]
+        if not safe_tokens:
+            return
+        safe_q = " ".join(safe_tokens)
+        if safe_q not in queries:
+            queries.append(safe_q)
+
+    if raw_parts:
+        _add(f"{brand} {' '.join(raw_parts[:3])}" if brand else " ".join(raw_parts[:3]))
+        if len(raw_parts) >= 2:
+            _add(f"{brand} {' '.join(raw_parts[:2])}" if brand else " ".join(raw_parts[:2]))
+            if brand and len(raw_parts[1]) >= 2:
+                _add(f"{brand} {raw_parts[1]}")
+        # 最も特徴的な長めの語句1〜2個で再検索
+        by_len = sorted(raw_parts, key=len, reverse=True)
+        if brand and by_len and len(by_len[0]) >= 3:
+            _add(f"{brand} {by_len[0]}")
+        elif len(by_len) >= 2:
+            _add(f"{by_len[0]} {by_len[1]}")
+    elif brand:
+        _add(brand)
+    return queries
+
+
 def find_smallest_jan_via_rakuten(brand, name):
     """楽天 Product Search API だけで最小容量の13桁JANを探す（Gemini追加消費なし）。"""
     brand = (brand or "").strip()
     name = (name or "").strip()
     norm_brand = normalize_text(brand)
-    norm_name = normalize_text(name)
-    if brand and norm_brand and norm_brand not in norm_name:
-        keyword = f"{brand} {name}".strip()
-    else:
-        keyword = name or brand
 
-    products, err = search_by_keyword(keyword)
-    if (not products) and brand and keyword != name and name:
-        products, err = search_by_keyword(name)
-    if err or not products:
-        return "", err or "楽天で見つかりませんでした"
+    queries = _build_rakuten_search_queries(brand, name)
+    products = []
+    last_err = ""
+    for qidx, keyword in enumerate(queries):
+        if qidx > 0:
+            time.sleep(1.2)
+        products, err = search_by_keyword(keyword)
+        if err:
+            last_err = err
+            continue
+        if products:
+            break
+    if not products:
+        return "", last_err or "楽天で見つかりませんでした"
 
     picked, _reason, _ = choose_smallest(products, brand, name)
     if picked:
@@ -184,7 +237,7 @@ def find_smallest_jan_via_rakuten(brand, name):
         elif tokens:
             hits = [tok for tok in tokens if tok in norm_pname]
             ratio = len(hits) / len(tokens)
-            if ratio >= 0.6 and (len(hits) >= 2 or any(len(tok) >= 4 for tok in hits)):
+            if (ratio >= 0.5 and (len(hits) >= 2 or any(len(tok) >= 4 for tok in hits))) or any(len(tok) >= 5 for tok in hits):
                 is_match = True
         if not is_match:
             continue
@@ -236,6 +289,8 @@ def main():
             if theme_added >= target_count:
                 print(f"  🎯 目標 {target_count}件に達したため、このテーマを終了します")
                 break
+            if pidx > 1:
+                time.sleep(1.2)
             brand = product["brand"]
             name = product["name"]
             hinted_jan = product.get("jan") or ""

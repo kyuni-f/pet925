@@ -100,6 +100,7 @@ GEMINI_429_WAIT_SECONDS = 15
 GEMINI_MIN_INTERVAL_SECONDS = 6.5
 _LAST_GEMINI_CALL_AT = 0.0
 _EXHAUSTED_GEMINI_MODELS = set()
+_GROUNDING_QUOTA_EXHAUSTED = False
 _DISCOVERED_GEMINI_MODELS = None
 GEMINI_JSON_CACHE = {}
 DESC_MIN_LEN = 48
@@ -983,11 +984,22 @@ def _gemini_json(
     with_grounding_chunks=False,
     fallback_without_grounding=False,
 ):
-    global _LAST_GEMINI_CALL_AT
+    global _LAST_GEMINI_CALL_AT, _GROUNDING_QUOTA_EXHAUSTED
     if not GEMINI_API_KEY:
         err = "GEMINI_API_KEY が未設定です"
         return (None, err, []) if with_grounding_chunks else (None, err)
     grounding_flag = bool(use_grounding)
+    if grounding_flag and _GROUNDING_QUOTA_EXHAUSTED:
+        if fallback_without_grounding:
+            return _gemini_json(
+                prompt,
+                use_grounding=False,
+                retries=retries,
+                with_grounding_chunks=with_grounding_chunks,
+                fallback_without_grounding=False,
+            )
+        err = "Google検索連携が日次上限に達しています"
+        return (None, err, []) if with_grounding_chunks else (None, err)
     cache_key = f"{'g' if grounding_flag else 'n'}:{hash(prompt)}"
     if cache_key in GEMINI_JSON_CACHE:
         cached = GEMINI_JSON_CACHE[cache_key]
@@ -1005,6 +1017,7 @@ def _gemini_json(
 
     last_err = "Geminiが応答しませんでした"
     tried_models = set()
+    rate_limited_models = 0
     queue = [m for m in _candidate_gemini_models(include_discovered=False) if not _is_exhausted(m)]
     discovered_loaded = False
     if not queue:
@@ -1041,6 +1054,7 @@ def _gemini_json(
                 last_err = f"Gemini API エラー 429 ({model_name}: {summary})"
                 if is_daily:
                     _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
+                    rate_limited_models += 1
                     print(f"    ⚠️ Gemini 429 日次上限 ({model_name}: {summary}) → 別モデルへ切替")
                     need_fallback = True
                     break
@@ -1050,6 +1064,7 @@ def _gemini_json(
                     time.sleep(wait_sec)
                     continue
                 _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
+                rate_limited_models += 1
                 print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
                 need_fallback = True
                 break
@@ -1102,6 +1117,9 @@ def _gemini_json(
                     if m not in prioritized and m not in tried_models and not _is_exhausted(m):
                         prioritized.append(m)
                 queue = prioritized
+
+    if grounding_flag and rate_limited_models >= 2:
+        _GROUNDING_QUOTA_EXHAUSTED = True
 
     if grounding_flag and fallback_without_grounding:
         print("    ↪️ Google検索連携が上限のため、通常モード（検索なし）で再試行します")
