@@ -89,7 +89,12 @@ OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
 PAGE_TEXT_LIMIT = 12000
 GEMINI_RETRY_WAIT_SECONDS = 4
+GEMINI_429_WAIT_SECONDS = 15
+GEMINI_MIN_INTERVAL_SECONDS = 6.5
+_LAST_GEMINI_CALL_AT = 0.0
 GEMINI_JSON_CACHE = {}
+DESC_MIN_LEN = 45
+DESC_MAX_LEN = 75
 DESC_BANNED_TERMS = (
     "膀胱炎",
     "腎臓病",
@@ -102,7 +107,7 @@ DESC_BANNED_TERMS = (
     "高品質",
     "first class",
 )
-# モール・SNS・百科。公式判定から外すだけで、メーカーのドメインは先に登録しない。
+# モール・SNS・百科・検索リダイレクト。公式判定から外すだけで、メーカーのドメインは先に登録しない。
 MALL_HOST_SUFFIXES = (
     "rakuten.co.jp",
     "amazon.co.jp",
@@ -119,6 +124,8 @@ MALL_HOST_SUFFIXES = (
     "twitter.com",
     "youtube.com",
     "google.com",
+    "googleapis.com",
+    "vertexaisearch.cloud.google.com",
     "wikipedia.org",
 )
 
@@ -730,12 +737,125 @@ def _extract_first_json(text):
         return None
 
 
-def _gemini_json(prompt, use_grounding=False, retries=2):
+def _parse_retry_after_seconds(resp, default_wait):
+    wait = float(default_wait)
+    try:
+        header = (resp.headers or {}).get("Retry-After")
+        if header is not None:
+            wait = max(wait, float(str(header).strip()))
+    except (TypeError, ValueError):
+        pass
+    try:
+        details = (resp.json().get("error") or {}).get("details") or []
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            delay = str(item.get("retryDelay") or "").strip()
+            match = re.match(r"^(\d+(?:\.\d+)?)s$", delay)
+            if match:
+                wait = max(wait, float(match.group(1)) + 1.0)
+    except Exception:
+        pass
+    return min(wait, 65.0)
+
+
+def _extract_grounding_chunks(data):
+    chunks = []
+    try:
+        candidates = data.get("candidates") or []
+        metadata = (candidates[0] if candidates else {}).get("groundingMetadata") or {}
+        for chunk in metadata.get("groundingChunks") or []:
+            if not isinstance(chunk, dict):
+                continue
+            web = chunk.get("web") or {}
+            uri = _http_url(str(web.get("uri") or ""))
+            title = str(web.get("title") or "").strip()
+            if uri:
+                chunks.append((uri, title))
+    except Exception:
+        return []
+    return chunks
+
+
+def _looks_like_mall_title(title):
+    text = (title or "").strip().lower()
+    if not text:
+        return False
+    return any(suffix in text for suffix in MALL_HOST_SUFFIXES)
+
+
+def _resolve_grounding_url(url):
+    clean = _http_url(url)
+    if not clean:
+        return ""
+    host = _host_of(clean)
+    if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
+        try:
+            resp = requests.get(
+                clean,
+                allow_redirects=True,
+                timeout=8,
+                stream=True,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            final_url = _http_url(resp.url)
+            resp.close()
+            return final_url
+        except Exception:
+            return ""
+    return clean
+
+
+def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
+    seen = set()
+    for raw in direct_urls or []:
+        url = _http_url(str(raw or ""))
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        if not is_mall_url(url):
+            return url
+
+    resolved_attempts = 0
+    for uri, title in grounding_chunks or []:
+        if not uri or uri in seen:
+            continue
+        seen.add(uri)
+        if _looks_like_mall_title(title):
+            continue
+        if not is_mall_url(uri):
+            return uri
+        host = _host_of(uri)
+        if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
+            if resolved_attempts >= max_resolve:
+                continue
+            resolved_attempts += 1
+            final_url = _resolve_grounding_url(uri)
+            if final_url and not is_mall_url(final_url):
+                return final_url
+    return ""
+
+
+def _trim_description(text, max_len=DESC_MAX_LEN):
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    clipped = cleaned[:max_len]
+    cut = clipped.rfind("。")
+    if cut >= DESC_MIN_LEN - 1:
+        return clipped[:cut + 1].strip()
+    return cleaned[:70].strip()
+
+
+def _gemini_json(prompt, use_grounding=False, retries=3, with_grounding_chunks=False):
+    global _LAST_GEMINI_CALL_AT
     if not GEMINI_API_KEY:
-        return None, "GEMINI_API_KEY が未設定です"
+        err = "GEMINI_API_KEY が未設定です"
+        return (None, err, []) if with_grounding_chunks else (None, err)
     cache_key = f"{'g' if use_grounding else 'n'}:{hash(prompt)}"
     if cache_key in GEMINI_JSON_CACHE:
-        return GEMINI_JSON_CACHE[cache_key]
+        cached = GEMINI_JSON_CACHE[cache_key]
+        return cached if with_grounding_chunks else (cached[0], cached[1])
     api_url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
@@ -747,40 +867,46 @@ def _gemini_json(prompt, use_grounding=False, retries=2):
     if use_grounding:
         payload["tools"] = [{"google_search": {}}]
     for attempt in range(retries + 1):
+        elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
+        if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
+            time.sleep(GEMINI_MIN_INTERVAL_SECONDS - elapsed)
+        _LAST_GEMINI_CALL_AT = time.monotonic()
         try:
             resp = requests.post(api_url, json=payload, timeout=45)
         except Exception as e:
             if attempt < retries:
                 time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                 continue
-            result = (None, f"Gemini通信エラー: {e}")
-            GEMINI_JSON_CACHE[cache_key] = result
-            return result
-        if resp.status_code in (429, 500, 503) and attempt < retries:
+            err = f"Gemini通信エラー: {e}"
+            return (None, err, []) if with_grounding_chunks else (None, err)
+        if resp.status_code == 429 and attempt < retries:
+            wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
+            print(f"    ⏳ Gemini 429 レート制限: {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{retries})")
+            time.sleep(wait_sec)
+            continue
+        if resp.status_code in (500, 503) and attempt < retries:
             time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
             continue
         if resp.status_code != 200:
-            result = (None, f"Gemini API エラー {resp.status_code}")
-            GEMINI_JSON_CACHE[cache_key] = result
-            return result
+            err = f"Gemini API エラー {resp.status_code}"
+            return (None, err, []) if with_grounding_chunks else (None, err)
         try:
             data = resp.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
         except (KeyError, IndexError, TypeError, ValueError):
-            result = (None, "Gemini応答を読めませんでした")
-            GEMINI_JSON_CACHE[cache_key] = result
-            return result
+            err = "Gemini応答を読めませんでした"
+            return (None, err, []) if with_grounding_chunks else (None, err)
         parsed = _extract_first_json(text)
         if not parsed:
-            result = (None, "Gemini応答がJSON形式ではありません")
-            GEMINI_JSON_CACHE[cache_key] = result
-            return result
-        result = (parsed, "")
+            err = "Gemini応答がJSON形式ではありません"
+            return (None, err, []) if with_grounding_chunks else (None, err)
+        chunks = _extract_grounding_chunks(data) if use_grounding else []
+        result = (parsed, "", chunks)
         GEMINI_JSON_CACHE[cache_key] = result
-        return result
-    result = (None, "Geminiが応答しませんでした")
-    GEMINI_JSON_CACHE[cache_key] = result
-    return result
+        return result if with_grounding_chunks else (parsed, "")
+    err = "Geminiが応答しませんでした"
+    return (None, err, []) if with_grounding_chunks else (None, err)
 
 
 def _ordered_allowed_tags(raw_tags, allowed_tags):
@@ -864,8 +990,9 @@ Google検索連携を使い、次の商品条件に一致する単品商品の�
 
 
 def _generate_copy_with_grounding(shop_name, maker_name, jan, raw_description, allowed_tags, existing_a8=""):
+    banned_list = "、".join(DESC_BANNED_TERMS)
     prompt = f"""あなたはペットフード比較サイトの編集担当です。
-Google検索連携を使って公式情報を確認し、薬機法・景表法に配慮した50〜70字の説明文とタグを作ってください。
+Google検索連携を使ってメーカー公式情報を確認し、薬機法・景表法に配慮した説明文・タグ・公式URLを返してください。
 
 【商品名】{shop_name}
 【メーカー】{maker_name or "不明"}
@@ -875,30 +1002,44 @@ Google検索連携を使って公式情報を確認し、薬機法・景表法�
 【許可タグ】{" ".join(sorted(allowed_tags))}
 
 ルール:
-- 効果効能を断定しない
-- 誇張・比較優良・治療表現を書かない
+- safe_desc_ja は必ず55〜65文字（50〜70文字以内）の日本語1〜2文にする
+- 効果効能の断定・誇張・比較優良・治療表現を書かない
+- 禁止語（絶対に使わない）: {banned_list}
+- 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
 - 公式情報にない内容を追加しない
+- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
+- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLは除外。見つからなければ空文字）
 
 JSONのみ:
 {{
   "official_name":"",
+  "official_url":"",
   "safe_desc_ja":"",
   "tags":[],
   "source_urls":[],
   "needs_review":false,
   "review_reason":""
 }}"""
-    parsed, error = _gemini_json(prompt, use_grounding=True)
+    parsed, error, grounding_chunks = _gemini_json(
+        prompt,
+        use_grounding=True,
+        with_grounding_chunks=True,
+    )
     if not parsed:
         return None, error
-    safe_desc = str(parsed.get("safe_desc_ja") or "").strip()
-    if safe_desc and not (50 <= len(safe_desc) <= 70):
-        safe_desc = safe_desc[:70].strip()
+    safe_desc = _trim_description(str(parsed.get("safe_desc_ja") or ""))
+    direct_urls = []
+    if parsed.get("official_url"):
+        direct_urls.append(str(parsed.get("official_url")))
+    for u in parsed.get("source_urls") or []:
+        direct_urls.append(str(u))
+    official_url = _pick_official_url(direct_urls, grounding_chunks)
     return {
         "official_name": str(parsed.get("official_name") or "").strip(),
+        "official_url": official_url,
         "safe_desc_ja": safe_desc,
         "tags": _ordered_allowed_tags(parsed.get("tags"), allowed_tags),
-        "source_urls": [u for u in (parsed.get("source_urls") or []) if _http_url(str(u))][:3],
+        "source_urls": [u for u in direct_urls if _http_url(u)][:3],
         "needs_review": bool(parsed.get("needs_review", False)),
         "review_reason": str(parsed.get("review_reason") or "").strip(),
     }, ""
@@ -1104,27 +1245,32 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
         if copy_data:
             if copy_data.get("official_name"):
                 display_name = copy_data["official_name"]
-            source_urls = copy_data.get("source_urls") or []
-            for url in source_urls:
-                if not is_mall_url(url):
-                    official_url = url
-                    break
+            candidate_official = _http_url(copy_data.get("official_url") or "")
+            if candidate_official and not is_mall_url(candidate_official):
+                official_url = candidate_official
+            if not official_url:
+                source_urls = copy_data.get("source_urls") or []
+                for url in source_urls:
+                    if not is_mall_url(url):
+                        official_url = url
+                        break
             if not official_url and _http_url(existing_a8):
                 official_url = _http_url(existing_a8)
+            if official_url:
+                print(f"    ✅ 公式URL: {official_url[:70]}")
 
-            description = copy_data.get("safe_desc_ja") or ""
-            if description:
-                description = description.strip()
-                if len(description) > 70:
-                    description = description[:70].strip()
+            description = _trim_description(copy_data.get("safe_desc_ja") or "")
             if description:
                 lowered = description.lower()
                 banned = [term for term in DESC_BANNED_TERMS if term in lowered]
                 if banned:
                     notes.append("禁止語が含まれるため説明文を採用しません: " + ", ".join(banned))
                     description = ""
-                elif not (50 <= len(description) <= 70):
-                    notes.append(f"説明文が{len(description)}字のため採用しません（目安は50〜70字）")
+                elif not (DESC_MIN_LEN <= len(description) <= DESC_MAX_LEN):
+                    notes.append(
+                        f"説明文が{len(description)}字のため採用しません"
+                        f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
+                    )
                     description = ""
                 else:
                     print(f"    ✅ 説明文生成: {description[:40]}...")

@@ -7,21 +7,33 @@
 """
 
 import csv
-import json
 import os
+import re
 import time
-import requests
 
-from pet_utils import normalize_jan, normalize_text, get_env_value, load_dict_rows
-from auto_collect_all import find_smallest_jan_with_gemini_grounding
+from pet_utils import normalize_jan, normalize_text, load_dict_rows
+from auto_collect_all import _gemini_json, find_smallest_jan_with_gemini_grounding
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 THEME_LIST = os.path.join(DATA_DIR, "theme_list.txt")
 PRODUCT_CSV = os.path.join(DATA_DIR, "products.csv")
 JAN_LIST = os.path.join(DATA_DIR, "jan_list.csv")
-GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
-GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_THEME_LIMIT = 10
+MAX_THEME_LIMIT = 20
+_FULLWIDTH_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
+
+
+def parse_theme_limit(theme, default=DEFAULT_THEME_LIMIT, max_limit=MAX_THEME_LIMIT):
+    text = (theme or "").translate(_FULLWIDTH_DIGITS)
+    match = re.search(r"(\d+)\s*(?:件|商品|個|つ|点)", text)
+    if not match:
+        return default
+    try:
+        value = int(match.group(1))
+    except ValueError:
+        return default
+    return max(1, min(value, max_limit))
 
 
 def load_themes(path):
@@ -50,23 +62,10 @@ def load_existing_products():
     return existing_jans, existing_names
 
 
-def _extract_first_json(text):
-    raw = (text or "").replace("```json", "").replace("```", "").strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        return json.loads(raw[start:end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-
-
-def discover_products_by_theme(theme, exclude_names):
-    if not GEMINI_API_KEY:
-        return [], "GEMINI_API_KEY が未設定です"
+def discover_products_by_theme(theme, exclude_names, target_count=DEFAULT_THEME_LIMIT):
+    candidate_limit = min(max(target_count * 2 + 4, 8), MAX_THEME_LIMIT)
     prompt = f"""あなたは日本国内のペットフード商品リサーチ担当です。
-Google検索連携を使い、次のテーマに合う商品を最大20件挙げてください。
+Google検索連携を使い、次のテーマに合う日本国内で流通する定番・人気商品を最大{candidate_limit}件挙げてください（目標採用数は{target_count}件）。
 既存登録の商品名は候補から除外してください。
 
 【テーマ】{theme}
@@ -78,28 +77,9 @@ Google検索連携を使い、次のテーマに合う商品を最大20件挙げ
     {{"brand":"","name":""}}
   ]
 }}"""
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.2},
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=45)
-    except Exception as e:
-        return [], f"Gemini通信エラー: {e}"
-    if resp.status_code != 200:
-        return [], f"Gemini API エラー {resp.status_code}"
-    try:
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError, ValueError):
-        return [], "Gemini応答を読めませんでした"
-    parsed = _extract_first_json(text)
+    parsed, error = _gemini_json(prompt, use_grounding=True)
     if not parsed:
-        return [], "Gemini応答がJSON形式ではありません"
+        return [], error or "Gemini応答を読めませんでした"
     items = []
     for row in parsed.get("products") or []:
         if not isinstance(row, dict):
@@ -111,6 +91,8 @@ Google検索連携を使い、次のテーマに合う商品を最大20件挙げ
         if normalize_text(name) in exclude_names:
             continue
         items.append({"brand": brand, "name": name})
+        if len(items) >= candidate_limit:
+            break
     return items, ""
 
 
@@ -135,8 +117,9 @@ def main():
 
     print(f"テーマ {len(themes)}件を処理します")
     for idx, theme in enumerate(themes, start=1):
-        print(f"\n[{idx}/{len(themes)}] {theme}")
-        products, error = discover_products_by_theme(theme, candidate_names)
+        target_count = parse_theme_limit(theme)
+        print(f"\n[{idx}/{len(themes)}] {theme}（目標 {target_count}件）")
+        products, error = discover_products_by_theme(theme, candidate_names, target_count=target_count)
         if error:
             print(f"  ⚠️ {error}")
             continue
@@ -144,7 +127,11 @@ def main():
             print("  ⚠️ 候補商品が見つかりませんでした")
             continue
         print(f"  候補 {len(products)}件")
+        theme_added = 0
         for pidx, product in enumerate(products, start=1):
+            if theme_added >= target_count:
+                print(f"  🎯 目標 {target_count}件に達したため、このテーマを終了します")
+                break
             brand = product["brand"]
             name = product["name"]
             candidate_names.add(normalize_text(name))
@@ -164,8 +151,9 @@ def main():
                 continue
             seen_jans.add(jan)
             found_jans.append(jan)
-            print(f"      ✅ JAN: {jan}")
-            time.sleep(1.5)
+            theme_added += 1
+            print(f"      ✅ JAN: {jan} ({theme_added}/{target_count})")
+            time.sleep(1.0)
 
     write_jan_list(JAN_LIST, found_jans)
     print(f"\n出力: {JAN_LIST} ({len(found_jans)}件)")
