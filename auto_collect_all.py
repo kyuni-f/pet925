@@ -85,6 +85,8 @@ RAKUTEN_ACCESS_KEY = get_env_value("RAKUTEN_ACCESS_KEY")
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
 GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+GEMINI_COPY_BATCH_SIZE = 5
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
 PAGE_TEXT_LIMIT = 12000
@@ -92,6 +94,7 @@ GEMINI_RETRY_WAIT_SECONDS = 4
 GEMINI_429_WAIT_SECONDS = 15
 GEMINI_MIN_INTERVAL_SECONDS = 6.5
 _LAST_GEMINI_CALL_AT = 0.0
+_EXHAUSTED_GEMINI_MODELS = set()
 GEMINI_JSON_CACHE = {}
 DESC_MIN_LEN = 48
 DESC_MAX_LEN = 72
@@ -847,7 +850,42 @@ def _trim_description(text, max_len=DESC_MAX_LEN):
     return cleaned[:66].strip()
 
 
-def _gemini_json(prompt, use_grounding=False, retries=3, with_grounding_chunks=False):
+def _inspect_gemini_429(resp):
+    """429応答から日次上限かどうかと、ログ用の短い理由を返す。"""
+    quota_ids = []
+    message = ""
+    try:
+        err = (resp.json() or {}).get("error") or {}
+        message = str(err.get("message") or "").strip()
+        for detail in err.get("details") or []:
+            if not isinstance(detail, dict):
+                continue
+            for v in detail.get("violations") or []:
+                if not isinstance(v, dict):
+                    continue
+                qid = str(v.get("quotaId") or v.get("quotaMetric") or "").strip()
+                if qid:
+                    quota_ids.append(qid)
+    except Exception:
+        pass
+    joined = " ".join(quota_ids + [message]).lower()
+    is_daily = any(
+        marker in joined
+        for marker in ("perday", "per_day", "daily", "rpd", "limit: 0")
+    )
+    summary = ", ".join(quota_ids[:2]) if quota_ids else (message[:90] or "rate limit")
+    return is_daily, summary
+
+
+def _candidate_gemini_models():
+    models = []
+    for name in (GEMINI_MODEL,) + tuple(GEMINI_FALLBACK_MODELS):
+        if name and name not in models:
+            models.append(name)
+    return models
+
+
+def _gemini_json(prompt, use_grounding=False, retries=2, with_grounding_chunks=False):
     global _LAST_GEMINI_CALL_AT
     if not GEMINI_API_KEY:
         err = "GEMINI_API_KEY が未設定です"
@@ -856,57 +894,80 @@ def _gemini_json(prompt, use_grounding=False, retries=3, with_grounding_chunks=F
     if cache_key in GEMINI_JSON_CACHE:
         cached = GEMINI_JSON_CACHE[cache_key]
         return cached if with_grounding_chunks else (cached[0], cached[1])
-    api_url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1},
     }
     if use_grounding:
         payload["tools"] = [{"google_search": {}}]
-    for attempt in range(retries + 1):
-        elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
-        if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
-            time.sleep(GEMINI_MIN_INTERVAL_SECONDS - elapsed)
-        _LAST_GEMINI_CALL_AT = time.monotonic()
-        try:
-            resp = requests.post(api_url, json=payload, timeout=45)
-        except Exception as e:
-            if attempt < retries:
+
+    last_err = "Geminiが応答しませんでした"
+    models = [m for m in _candidate_gemini_models() if m not in _EXHAUSTED_GEMINI_MODELS]
+    if not models:
+        err = "利用可能なGeminiモデルがすべて上限に達しました"
+        return (None, err, []) if with_grounding_chunks else (None, err)
+
+    for model_name in models:
+        api_url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        for attempt in range(retries + 1):
+            elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
+            if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
+                time.sleep(GEMINI_MIN_INTERVAL_SECONDS - elapsed)
+            _LAST_GEMINI_CALL_AT = time.monotonic()
+            try:
+                resp = requests.post(api_url, json=payload, timeout=45)
+            except Exception as e:
+                last_err = f"Gemini通信エラー: {e}"
+                if attempt < retries:
+                    time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
+                    continue
+                break
+            if resp.status_code == 429:
+                is_daily, summary = _inspect_gemini_429(resp)
+                last_err = f"Gemini API エラー 429 ({model_name}: {summary})"
+                if is_daily:
+                    _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                    print(f"    ⚠️ Gemini 429 日次上限 ({model_name}: {summary}) → 別モデルへ切替")
+                    break
+                if attempt < retries:
+                    wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
+                    print(f"    ⏳ Gemini 429 レート制限 ({model_name}: {summary}): {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{retries})")
+                    time.sleep(wait_sec)
+                    continue
+                print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
+                break
+            if resp.status_code == 404:
+                _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                last_err = f"Gemini API エラー 404 ({model_name})"
+                print(f"    ⚠️ Geminiモデル未利用 ({model_name}) → 別モデルへ切替")
+                break
+            if resp.status_code in (500, 503) and attempt < retries:
+                last_err = f"Gemini API エラー {resp.status_code} ({model_name})"
                 time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                 continue
-            err = f"Gemini通信エラー: {e}"
-            return (None, err, []) if with_grounding_chunks else (None, err)
-        if resp.status_code == 429 and attempt < retries:
-            wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
-            print(f"    ⏳ Gemini 429 レート制限: {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{retries})")
-            time.sleep(wait_sec)
-            continue
-        if resp.status_code in (500, 503) and attempt < retries:
-            time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
-            continue
-        if resp.status_code != 200:
-            err = f"Gemini API エラー {resp.status_code}"
-            return (None, err, []) if with_grounding_chunks else (None, err)
-        try:
-            data = resp.json()
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
-        except (KeyError, IndexError, TypeError, ValueError):
-            err = "Gemini応答を読めませんでした"
-            return (None, err, []) if with_grounding_chunks else (None, err)
-        parsed = _extract_first_json(text)
-        if not parsed:
-            err = "Gemini応答がJSON形式ではありません"
-            return (None, err, []) if with_grounding_chunks else (None, err)
-        chunks = _extract_grounding_chunks(data) if use_grounding else []
-        result = (parsed, "", chunks)
-        GEMINI_JSON_CACHE[cache_key] = result
-        return result if with_grounding_chunks else (parsed, "")
-    err = "Geminiが応答しませんでした"
-    return (None, err, []) if with_grounding_chunks else (None, err)
+            if resp.status_code != 200:
+                last_err = f"Gemini API エラー {resp.status_code} ({model_name})"
+                break
+            try:
+                data = resp.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            except (KeyError, IndexError, TypeError, ValueError):
+                last_err = "Gemini応答を読めませんでした"
+                break
+            parsed = _extract_first_json(text)
+            if not parsed:
+                last_err = "Gemini応答がJSON形式ではありません"
+                break
+            chunks = _extract_grounding_chunks(data) if use_grounding else []
+            result = (parsed, "", chunks)
+            GEMINI_JSON_CACHE[cache_key] = result
+            return result if with_grounding_chunks else (parsed, "")
+    return (None, last_err, []) if with_grounding_chunks else (None, last_err)
 
 
 def _ordered_allowed_tags(raw_tags, allowed_tags):
@@ -928,6 +989,8 @@ def _name_similarity_for_validation(query_name, candidate_name):
     right = normalize_text(WEIGHT_RE.sub(" ", candidate_name or ""))
     if not left or not right:
         return 0.0
+    if (len(left) >= 4 and left in right) or (len(right) >= 4 and right in left):
+        return 1.0
     return SequenceMatcher(None, left, right).ratio()
 
 
@@ -1043,6 +1106,126 @@ JSONのみ:
         "needs_review": bool(parsed.get("needs_review", False)),
         "review_reason": str(parsed.get("review_reason") or "").strip(),
     }, ""
+
+
+def _product_match_tokens(shop_name, maker_name):
+    tokens = set()
+    for text in (maker_name or "", shop_name or ""):
+        for tok in re.findall(r"[A-Za-z0-9]{3,}|[ァ-ヶー]{3,}|[一-龥]{2,}", text):
+            low = tok.lower()
+            if low not in ("dog", "cat", "food", "pet", "フード", "キャット", "ドッグ", "ペット"):
+                tokens.add(low)
+    return tokens
+
+
+def _filter_chunks_for_product(grounding_chunks, shop_name, maker_name):
+    tokens = _product_match_tokens(shop_name, maker_name)
+    if not tokens:
+        return []
+    matched = []
+    for uri, title in grounding_chunks or []:
+        blob = f"{title} {uri}".lower()
+        if any(tok in blob for tok in tokens):
+            matched.append((uri, title))
+    return matched
+
+
+def _generate_copy_batch_with_grounding(items, allowed_tags):
+    """最大5商品を1回のGemini呼び出しでまとめて生成し、JANごとの辞書を返す。"""
+    if not items:
+        return {}, ""
+    banned_list = "、".join(DESC_BANNED_TERMS)
+    lines = []
+    for idx, item in enumerate(items, start=1):
+        lines.append(
+            f"{idx}. JAN={item['jan']} / 商品名={item['shop_name']} / "
+            f"メーカー={item.get('maker_name') or '不明'} / "
+            f"楽天説明文={(item.get('raw_description') or '')[:200] or 'なし'} / "
+            f"既存公式URL={item.get('existing_a8') or 'なし'}"
+        )
+    prompt = f"""あなたはペットフード比較サイトの編集担当です。
+Google検索連携を使って以下の{len(items)}商品のメーカー公式情報を確認し、各商品の説明文・タグ・公式URLをまとめてJSONで返してください。
+
+【対象商品】
+{chr(10).join(lines)}
+
+【許可タグ】{" ".join(sorted(allowed_tags))}
+
+ルール:
+- 対象商品すべてを漏れなく items 配列に含め、各要素に必ず元の jan をそのまま入れる
+- safe_desc_ja は60文字前後（55〜65文字を目安、48〜72文字以内）の日本語1〜2文にする
+- 効果効能の断定・誇張・比較優良・治療表現を書かない
+- 禁止語（絶対に使わない）: {banned_list}
+- 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
+- 公式情報にない内容を追加しない
+- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
+- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLは除外。見つからなければ空文字）
+
+JSONのみ:
+{{
+  "items":[
+    {{
+      "jan":"",
+      "official_name":"",
+      "official_url":"",
+      "safe_desc_ja":"",
+      "tags":[],
+      "source_urls":[],
+      "needs_review":false,
+      "review_reason":""
+    }}
+  ]
+}}"""
+    parsed, error, grounding_chunks = _gemini_json(
+        prompt,
+        use_grounding=True,
+        with_grounding_chunks=True,
+    )
+    if not parsed:
+        return {}, error
+
+    raw_items = parsed.get("items") or []
+    by_jan = {}
+    for row in raw_items:
+        if not isinstance(row, dict):
+            continue
+        jan = normalize_jan(str(row.get("jan") or ""))
+        if not jan:
+            continue
+        by_jan[jan] = row
+
+    results = {}
+    for item in items:
+        jan = normalize_jan(item["jan"])
+        row = by_jan.get(jan)
+        if not row:
+            continue
+        safe_desc = _trim_description(str(row.get("safe_desc_ja") or ""))
+        direct_urls = []
+        if row.get("official_url"):
+            direct_urls.append(str(row.get("official_url")))
+        for u in row.get("source_urls") or []:
+            direct_urls.append(str(u))
+        scoped_chunks = (
+            grounding_chunks
+            if len(items) == 1
+            else _filter_chunks_for_product(
+                grounding_chunks,
+                item.get("shop_name") or "",
+                item.get("maker_name") or "",
+            )
+        )
+        official_url = _pick_official_url(direct_urls, scoped_chunks)
+        results[jan] = {
+            "official_name": str(row.get("official_name") or "").strip(),
+            "official_url": official_url,
+            "safe_desc_ja": safe_desc,
+            "tags": _ordered_allowed_tags(row.get("tags"), allowed_tags),
+            "source_urls": [u for u in direct_urls if _http_url(u)][:3],
+            "needs_review": bool(row.get("needs_review", False)),
+            "review_reason": str(row.get("review_reason") or "").strip(),
+        }
+    return results, ""
 
 
 # ─────────────────────────────────────────────
@@ -1212,12 +1395,7 @@ def assign_tags_from_facts(badges, paragraph, description, allowed_tags):
     return ordered, notes
 
 
-def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row):
-    """
-    楽天の商品名から公式ページを開き、正式な商品名と説明文とタグを決める。
-    説明文は Gemini が1回書く。タグは表示行と説明文からプログラムが決める。
-    Gemini が失敗したときは、既存の説明文を残す。
-    """
+def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_tags):
     existing_row = existing_row or {}
     notes = []
     existing_a8 = existing_row.get("a8") or ""
@@ -1229,72 +1407,66 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
     display_name = shop_name
     write_desc = False
     description = ""
-
     tags = ""
     write_tags = False
-    if GEMINI_API_KEY:
-        print("  🤖 Gemini+Google検索連携で公式情報を検索中...")
-        copy_data, reason = _generate_copy_with_grounding(
-            shop_name,
-            maker_name,
-            jan,
-            raw_description,
-            allowed_tags,
-            existing_a8=existing_a8,
-        )
-        if copy_data:
-            if copy_data.get("official_name"):
-                display_name = copy_data["official_name"]
-            candidate_official = _http_url(copy_data.get("official_url") or "")
-            if candidate_official and not is_mall_url(candidate_official):
-                official_url = candidate_official
-            if not official_url:
-                source_urls = copy_data.get("source_urls") or []
-                for url in source_urls:
-                    if not is_mall_url(url):
-                        official_url = url
-                        break
-            if not official_url and _http_url(existing_a8):
-                official_url = _http_url(existing_a8)
-            if official_url:
-                print(f"    ✅ 公式URL: {official_url[:70]}")
 
-            description = _trim_description(copy_data.get("safe_desc_ja") or "")
-            if description:
-                lowered = description.lower()
-                banned = [term for term in DESC_BANNED_TERMS if term in lowered]
-                if banned:
-                    notes.append("禁止語が含まれるため説明文を採用しません: " + ", ".join(banned))
-                    description = ""
-                elif not (DESC_MIN_LEN <= len(description) <= DESC_MAX_LEN):
-                    notes.append(
-                        f"説明文が{len(description)}字のため採用しません"
-                        f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
-                    )
-                    description = ""
-                else:
-                    print(f"    ✅ 説明文生成: {description[:40]}...")
-            if description:
-                write_desc = True
-            else:
-                notes.append("説明文を確定できませんでした。既存の説明文を残します")
-
-            tag_list = copy_data.get("tags") or []
-            tag_list = align_species_tags(tag_list, f"{display_name} {description}")
-            tag_list = [tag for tag in tag_list if tag in allowed_tags]
-            if tag_list:
-                tags = " ".join(tag_list)
-                write_tags = True
-                print(f"    🏷️ タグ: {tags}")
-            else:
-                notes.append("タグを確定できませんでした。既存のタグを残します")
-
-            if copy_data.get("needs_review"):
-                notes.append(copy_data.get("review_reason") or "根拠が弱いため要確認です")
-        else:
-            notes.append((reason or "Geminiが公式情報を返せませんでした") + "。既存の説明文とタグを残します")
-    elif not GEMINI_API_KEY:
+    if not GEMINI_API_KEY:
         notes.append("Geminiが未設定のため、説明文とタグは既存のままです")
+    elif copy_data:
+        if copy_data.get("official_name"):
+            display_name = copy_data["official_name"]
+        candidate_official = _http_url(copy_data.get("official_url") or "")
+        if candidate_official and not is_mall_url(candidate_official):
+            official_url = candidate_official
+        if not official_url:
+            source_urls = copy_data.get("source_urls") or []
+            for url in source_urls:
+                if not is_mall_url(url):
+                    official_url = url
+                    break
+        if not official_url and _http_url(existing_a8):
+            official_url = _http_url(existing_a8)
+        if official_url:
+            print(f"    ✅ 公式URL: {official_url[:70]}")
+
+        description = _trim_description(copy_data.get("safe_desc_ja") or "")
+        if description:
+            lowered = description.lower()
+            banned = [term for term in DESC_BANNED_TERMS if term in lowered]
+            if banned:
+                notes.append("禁止語が含まれるため説明文を採用しません: " + ", ".join(banned))
+                description = ""
+            elif not (DESC_MIN_LEN <= len(description) <= DESC_MAX_LEN):
+                notes.append(
+                    f"説明文が{len(description)}字のため採用しません"
+                    f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
+                )
+                description = ""
+            else:
+                print(f"    ✅ 説明文生成 ({len(description)}字): {description[:40]}...")
+        if description:
+            write_desc = True
+        else:
+            notes.append("説明文を確定できませんでした。既存の説明文を残します")
+
+        tag_list = copy_data.get("tags") or []
+        tag_list = align_species_tags(tag_list, f"{display_name} {description}")
+        ordered_tags = [tag for tag in TAG_ORDER if tag in tag_list and tag in allowed_tags]
+        for tag in tag_list:
+            if tag in allowed_tags and tag not in ordered_tags:
+                ordered_tags.append(tag)
+        tag_list = ordered_tags
+        if tag_list:
+            tags = " ".join(tag_list)
+            write_tags = True
+            print(f"    🏷️ タグ: {tags}")
+        else:
+            notes.append("タグを確定できませんでした。既存のタグを残します")
+
+        if copy_data.get("needs_review"):
+            notes.append(copy_data.get("review_reason") or "根拠が弱いため要確認です")
+    else:
+        notes.append((reason or "Geminiが公式情報を返せませんでした") + "。既存の説明文とタグを残します")
 
     if not write_desc and existing_desc:
         description = existing_desc
@@ -1309,6 +1481,74 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
         "size": extract_weight(shop_name),
         "notes": notes,
     }
+
+
+def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row):
+    """
+    楽天の商品名から公式情報を検索し、正式な商品名と説明文とタグを決める。
+    Gemini が失敗したときは、既存の説明文を残す。
+    """
+    existing_row = existing_row or {}
+    existing_a8 = existing_row.get("a8") or ""
+    copy_data = None
+    reason = ""
+    if GEMINI_API_KEY:
+        print("  🤖 Gemini+Google検索連携で公式情報を検索中...")
+        copy_data, reason = _generate_copy_with_grounding(
+            shop_name,
+            maker_name,
+            jan,
+            raw_description,
+            allowed_tags,
+            existing_a8=existing_a8,
+        )
+    return _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_tags)
+
+
+def resolve_product_copies_batch(fetched_items, allowed_tags, batch_size=GEMINI_COPY_BATCH_SIZE):
+    """複数商品の説明文・タグ・公式URLを最大5件ずつ1回のGemini呼び出しでまとめて生成する。"""
+    copies = {}
+    if not fetched_items:
+        return copies
+    step = max(1, int(batch_size or 1))
+    for start in range(0, len(fetched_items), step):
+        chunk = fetched_items[start:start + step]
+        if len(chunk) == 1 or not GEMINI_API_KEY:
+            for entry in chunk:
+                copies[entry["jan"]] = resolve_product_copy(
+                    entry["shop_name"],
+                    entry.get("maker_name") or "",
+                    entry.get("raw_desc") or "",
+                    entry["jan"],
+                    allowed_tags,
+                    entry.get("existing"),
+                )
+            continue
+        print(f"\n🤖 Gemini+Google検索連携で {len(chunk)}商品をまとめて生成中...")
+        batch_payload = [
+            {
+                "jan": e["jan"],
+                "shop_name": e["shop_name"],
+                "maker_name": e.get("maker_name") or "",
+                "raw_description": e.get("raw_desc") or "",
+                "existing_a8": (e.get("existing") or {}).get("a8") or "",
+            }
+            for e in chunk
+        ]
+        batch_map, reason = _generate_copy_batch_with_grounding(batch_payload, allowed_tags)
+        for entry in chunk:
+            jan = normalize_jan(entry["jan"])
+            print(f"  📦 {jan} / {entry['shop_name'][:35]}")
+            copy_data = batch_map.get(jan)
+            item_reason = reason or ("まとめ生成の応答に対象JANが含まれませんでした" if not copy_data else "")
+            copies[entry["jan"]] = _finalize_copy_result(
+                copy_data,
+                item_reason,
+                entry["shop_name"],
+                entry.get("existing"),
+                allowed_tags,
+            )
+    return copies
 
 
 def apply_product_copy(new_row, existing_row, copy):
@@ -1565,23 +1805,23 @@ def main(jan_list_path, img_only=False):
             print("画像の更新はありませんでした。")
         return
 
-    # ── 各JANを処理 ──
+    # ── 各JANを処理（Step 1: 楽天/Yahooで画像・価格を取得） ──
     collected = []
     updated = []
     reviews = []
+    fetched_items = []
     success_count = 0
     update_jans_set = set(update_jans)
 
     for idx, jan in enumerate(all_jans):
         if idx > 0:
-            wait = 3.0 + random.uniform(0.5, 2.0)
+            wait = 2.0 + random.uniform(0.5, 1.5)
             print(f"\n⏳ {wait:.0f}秒待機（レート制限回避）...")
             time.sleep(wait)
 
         is_update = jan in update_jans_set
         print(f"\n{'─'*50}")
         print(f"[{idx+1}/{len(all_jans)}] JAN: {jan} {'（更新）' if is_update else '（新規）'}")
-
 
         # Step 1: Product Search API v2（一発取得）
         prod_data = fetch_product_search_v2(jan)
@@ -1607,12 +1847,6 @@ def main(jan_list_path, img_only=False):
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
-            copy = resolve_product_copy(
-                product_name, maker_name, raw_desc, jan, allowed_tags, existing,
-            )
-            record_review(reviews, jan, copy)
-
-            # ブランド名（APIのメーカー名をそのまま。空なら空欄）
             brand_display = maker_name or ""
             price_str = str(catalog_price) if catalog_price and catalog_price > 0 else "0"
 
@@ -1621,18 +1855,18 @@ def main(jan_list_path, img_only=False):
             new_row['name'] = product_name
             new_row['brand'] = brand_display
             new_row['img'] = image_url or '#'
-            new_row['rak'] = '#'  # 表示時に商品名で検索URLを生成させる
+            new_row['rak'] = '#'
             new_row['rak_p'] = price_str
-            apply_product_copy(new_row, existing, copy)
-
-            if is_update:
-                merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
-                updated.append(merged)
-            else:
-                collected.append(new_row)
-            success_count += 1
+            fetched_items.append({
+                "jan": jan,
+                "is_update": is_update,
+                "shop_name": product_name,
+                "maker_name": maker_name,
+                "raw_desc": raw_desc,
+                "new_row": new_row,
+                "existing": existing,
+            })
             continue
-
 
         # Step 1-b: Item Search API（フォールバック）
         print(f"  [フォールバック] Item Search API を試行...")
@@ -1649,26 +1883,23 @@ def main(jan_list_path, img_only=False):
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
-            copy = resolve_product_copy(product_name, "", "", jan, allowed_tags, existing)
-            record_review(reviews, jan, copy)
-
             new_row = {f: '#' for f in fieldnames}
             new_row['jan'] = jan
             new_row['name'] = product_name
             new_row['brand'] = ''
             new_row['img'] = image_url or '#'
-            new_row['rak'] = item_url or '#'  # 実商品URLがあれば使用、なければ表示時に商品名で生成
+            new_row['rak'] = item_url or '#'
             new_row['rak_p'] = '0'
-            apply_product_copy(new_row, existing, copy)
-
-            if is_update:
-                merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
-                updated.append(merged)
-            else:
-                collected.append(new_row)
-            success_count += 1
+            fetched_items.append({
+                "jan": jan,
+                "is_update": is_update,
+                "shop_name": product_name,
+                "maker_name": "",
+                "raw_desc": "",
+                "new_row": new_row,
+                "existing": existing,
+            })
             continue
-
 
         # Step 1-c: Yahoo! ショッピング（最終フォールバック）
         print(f"  [最終フォールバック] Yahoo!ショッピングAPI を試行...")
@@ -1684,27 +1915,42 @@ def main(jan_list_path, img_only=False):
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
-            copy = resolve_product_copy(product_name, "", "", jan, allowed_tags, existing)
-            record_review(reviews, jan, copy)
-
             new_row = {f: '#' for f in fieldnames}
             new_row['jan'] = jan
             new_row['name'] = product_name
             new_row['brand'] = ''
             new_row['img'] = image_url or '#'
-            new_row['yah'] = '#'  # 表示時に商品名で検索URLを生成させる
+            new_row['yah'] = '#'
             new_row['rak_p'] = '0'
-            apply_product_copy(new_row, existing, copy)
-
-            if is_update:
-                merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
-                updated.append(merged)
-            else:
-                collected.append(new_row)
-            success_count += 1
+            fetched_items.append({
+                "jan": jan,
+                "is_update": is_update,
+                "shop_name": product_name,
+                "maker_name": "",
+                "raw_desc": "",
+                "new_row": new_row,
+                "existing": existing,
+            })
             continue
 
         print(f"  ❌ 全API失敗: JAN={jan}")
+
+    # ── Step 2: 説明文・タグ・公式URLを最大5件まとめて生成 ──
+    copies_by_jan = resolve_product_copies_batch(fetched_items, allowed_tags)
+    for item in fetched_items:
+        jan = item["jan"]
+        existing = item["existing"]
+        new_row = item["new_row"]
+        copy = copies_by_jan[jan]
+        record_review(reviews, jan, copy)
+        apply_product_copy(new_row, existing, copy)
+
+        if item["is_update"]:
+            merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
+            updated.append(merged)
+        else:
+            collected.append(new_row)
+        success_count += 1
 
     # ── products.csv に追記・更新 ──
     print(f"\n{'='*60}")
