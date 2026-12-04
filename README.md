@@ -22,13 +22,14 @@
 - **`common.js`** : `main.js`と`search_worker.js`の両方から読み込まれる共通ロジック。検索キーワードの正規化`normalize()`と、種類枠の判定（`isKindCategory` / `itemMatchesKind` / 枠の並び順）
 - **`comment_logic.js`** : 店員コメント（`pickStoreComments()` / `pickKeywordComments()` / 検索語→condタグ紐付け）と、検索画面のよく検索されているワード（`pickPopularSearchWords()`）の選定ロジック。DOM操作から分離し、Jestでのユニットテストを可能にしている
 - **`jsconfig.json`** : エディタ上の型チェック設定。`checkJs`は全体では無効にし、ファイル先頭に`// @ts-check`があるファイル（`common.js`/`comment_logic.js`）だけがオプトインで検査される。`main.js`/`data_master.js`は`// @ts-check`を付けていないため検査対象外（ただしグローバル変数の補完・定義ジャンプのために`include`には含めている）
-- **`tests/`** : Jestによるユニットテスト（`npm test`で実行）
+- **`tests/`** : ユニットテスト。JS 側は Jest（`npm test`）、Python 側（Gemini 安全ガード・文字数リトライ・犬猫誤マッチ防止）は `tests/test_gemini_and_discover.py`（`python3 -m unittest discover -s tests`）
 - **`product_data.json`** : 検索エンジンが読み込む商品データベース（メタ情報）
 - **`product_data_*.json`** : 商品データの分割チャンク（ビルド時に生成）
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
-- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。楽天説明が薄いときは Gemini の Google検索連携で公式情報を調べ、50〜70字の説明文とタグを生成する。食い違いと失敗は `collect_review.txt`（Git管理外）
+- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv` / `data/jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。複数商品は最大5件バッチで Gemini（Google検索連携。上限時は通常モードへフォールバック）に渡し、55〜65字目安（最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法禁止語チェック維持）の説明文とタグ・公式URL候補を生成する。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。食い違いと失敗は `collect_review.txt`（Git管理外）
 - **`collect_from_names.py`** : ブランドと商品名（`name_list.csv`）から収集する。楽天 Product Search は1商品につき1回で、その応答の JAN と画像を使う。終わるとブラウザの確認ページが開き、「CSVに反映」で商品名・ブランド・タグ・説明文・容量だけを書き戻す（`npm run collect:names`）。ビルドはしない
-- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 10件」）をもとに、Gemini Google検索連携で未登録商品を調べ、最小容量JANを `data/jan_list.csv` へ書き出す
+- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 10件」）をもとに、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
+- **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py` → `csv_to_json.py` を自動実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持）。`data/products.csv` 更新 push では `csv_to_json.py` のみ実行
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）
 - **`name_list.csv`** : `collect_from_names.py` の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない
@@ -52,8 +53,9 @@ npm run build
 # 4. 開発中（CSV の変更を監視して自動ビルド）
 npm start
 
-# 5. ユニットテスト
+# 5. ユニットテスト（JS / Python）
 npm test
+python3 -m unittest discover -s tests
 
 # 6. 商品を増やす（JAN収集 + ビルド）
 npm run collect:all
@@ -73,16 +75,18 @@ npm run collect:img
 # 11. 画像URLと公式ページURLのリンク切れ確認（CSVは書き換えない）
 npm run check:links
 
-# 12. 公開（ビルドが通ったら git）
+# 12. 公開（本番 main を壊さないため、作業用ブランチ → PR → マージで反映）
+git checkout -b 作業用ブランチ名
 git status
 git add 載せるファイル
 git commit -m "メッセージ"
-git push
+git push -u origin 作業用ブランチ名
+# GitHub の PR 画面で内容を確認し、Merge pull request → Confirm merge（完了後に Delete branch 可）
 ```
 
 ビルドと公開で別名のコマンドは使いません。`python3 csv_to_json.py` は `npm run build` と同じです。CSV だけ更新したいときはマニュアルの `npm run collect`（ビルドなし）を見てください。
 
-> **運用マップと手順の詳細**（商品の増やし方、JAN収集、マスターCSV、公開チェック）は `docs/MANUAL.md` を参照してください。
+> **運用マップと手順の詳細**（商品の増やし方、テーマ全自動収集と Gemini 安全ガード、JAN収集、マスターCSV、ブランチ・PR・マージによる公開手順）は `docs/MANUAL.md` を参照してください。
 
 ## 🖼 画像取得の仕組み
 

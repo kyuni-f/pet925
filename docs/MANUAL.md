@@ -15,8 +15,10 @@ flowchart TD
   start --> code[見た目や動きを直す]
   start --> pub[サイトに出す]
 
+  add --> theme["data/theme_list.txt にテーマを書く（全自動）"]
   add --> jan["jan_list.csv に JAN を書く"]
   add --> names["name_list.csv に brand と name を書く"]
+  theme --> actions["push → GitHub Actions が探索・収集・ビルド・自動コミット"]
   jan --> collect["npm run collect:all"]
   names --> collectNames["npm run collect:names"]
   collect --> csv["data/products.csv に追加または一部更新"]
@@ -39,19 +41,22 @@ flowchart TD
   files --> preview
 
   preview --> pub
-  pub --> buildPub["npm run build"]
-  buildPub --> git["git status → commit → push"]
-  git --> live[GitHub Pages に公開]
+  pub --> buildPub["npm run build & テスト確認"]
+  buildPub --> git["作業用ブランチへ commit → push → PR 作成 → Merge"]
+  git --> live[main 反映・GitHub Pages に公開]
+  actions --> live
 ```
 
 ### 役割の切り分け
 
 | 役割 | 担当 | やること | やらないこと |
 |---|---|---|---|
-| **集める（JAN）** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグを取る | サイト用 JSON は作らない（`collect:all` なら続けてビルドする） |
+| **テーマから未登録JANを探す** | `auto_discover.py`（`npm run discover:auto`） | `data/theme_list.txt` から候補商品を調べ、楽天優先で未登録の最小容量JANを `data/jan_list.csv` へ出力（犬・猫誤マッチ防止・API上限ガード付き） | `products.csv` や JSON の更新はしない |
+| **集める（JAN）** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグ・公式URLを取る（最大5件バッチ生成・文字数リトライ・API上限ガード付き） | サイト用 JSON は作らない（`collect:all` なら続けてビルドする） |
 | **集める（商品名）** | `collect_from_names.py`（`npm run collect:names`） | ブランドと商品名から JAN・画像・説明・タグを取る。確認ページで5列を直して CSV に戻せる | サイト用 JSON は作らない。見送り（JAN が無い行）はボタンでは書けない |
 | **説明だけ取り直す** | `desc_helper.py`（`npm run desc:helper`） | 商品名＋任意の公式ページ事実から `desc` を生成。タグは変更しない | CSV への自動書き込み、名前・画像・タグの更新はしない |
 | **検品して配る形にする** | `csv_to_json.py`（`npm run build`） | CSV の検証、JSON / `data_master.js` の生成、`images/{JAN}` があれば採用。確認用に `build_report.html` を出力（必須タグ欠け・矛盾・商品名の硬い一致・お悩みタグなし。JAN形式などはターミナル。説明文ではタグを提案しない） | ネットから画像は取らない |
+| **GitHub で自動収集・公開する** | `.github/workflows/auto_discover_publish.yml` | `data/theme_list.txt` 更新 push で探索→収集→ビルド→自動コミット。`data/products.csv` 更新 push でビルド→自動コミット | 新規JANが0件のときに `theme_list.txt` を消すことはしない |
 | **リンクの生死を見る** | `check_links.py`（`npm run check:links`） | `img` と `a8` の URL が 404 や 1px になっていないか確認。結果を `check_links_report.html` に出力 | CSV は書き換えない。ビルドにも使わない |
 | **画面で探す** | `main.js` + `search_worker.js` | 検索、フィルター、お気に入り、店員コメント | マスター CSV は読まない。ビルド済み JSON を読む |
 
@@ -59,6 +64,7 @@ flowchart TD
 
 | やりたいこと | 触る場所 | そのあと |
 |---|---|---|
+| テーマ指定で商品を全自動収集・公開する | `data/theme_list.txt` | push で GitHub Actions が自動実行（§3B）。ローカル確認は `npm run discover:auto` |
 | 商品を増やす（JANが分かっている） | `jan_list.csv` | `npm run collect:all` → 目視 → 必要なら §9 で公開 |
 | 商品を増やす（ブランドと商品名だけ） | `name_list.csv` | `npm run collect:names` → 確認ページで直して「CSVに反映」→ `npm run build` → 必要なら §9 で公開 |
 | 説明文だけを作り直す | `npm run desc:helper`（商品名を貼って生成 → `desc` に貼る。`tags` は触らない） | `npm run build` |
@@ -80,7 +86,7 @@ flowchart TD
 | シェア用の顔写真 | `og-image.jpg` | commit / push（ビルド不要） |
 | 画面の動き | `main.js` | 保存して Ctrl+F5 |
 | 検索の当たり方 | `search_worker.js` / `common.js` | 保存して Ctrl+F5 |
-| 公開 | 変更が保存されていること | `npm run build` → `git status` で確認 → commit / push |
+| 公開 | 変更が保存されていること | `npm run build` → テスト確認 → 作業用ブランチへ commit / push → PR 作成・マージ（§9） |
 
 ---
 
@@ -178,11 +184,17 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 2. 名前は取れたが画像が無い場合、**画像だけ** Item Search → 容量違いの兄弟SKU → Yahoo の順で補完する（商品名はカタログのまま）。
 3. 製品そのものが取れなければ **楽天 Item Search API**（画像ありの出品を最大10件見て `r.r10s.jp`、次に `data/image_shops.csv` の上から順のショップを優先）。
 4. それでも失敗したら **Yahoo!ショッピング API**（画像にショップロゴが入ることがある）。
-5. 楽天の商品説明が無い、または情報が薄いときは、`GEMINI_API_KEY` の **Google検索連携**で公式情報を検索する。メーカー公式・公式販売ページを優先し、モール情報だけの根拠には寄せない。
-6. 公式情報をもとに、50〜70字の安全な説明文（薬機法・景表法に配慮）と、`tags.csv` にあるキーだけのタグを生成する。根拠不足や不一致は `collect_review.txt` に出す。
+5. 複数商品は **最大5商品ずつバッチ化（1回の呼び出し）** し、`GEMINI_API_KEY` の **Google検索連携**でメーカー公式情報を探索・確認する。モールURLは除外し、メーカー公式と判断できるURLを `a8` 候補にする。Google検索連携がクォータ上限に達した場合は、通常モード（検索なし・楽天情報ベース）へフォールバックし、要確認フラグを付与する。
+6. **説明文の文字数対策と安全チェック**:
+   - プロンプトでは **55〜65字** を目安に指示し、最終採用ガードは **48〜72字**（`DESC_MIN_LEN = 48`、`DESC_MAX_LEN = 72`）。
+   - 初回生成で 48字未満 または 72字超 になった商品だけを対象に、**通常モード（検索なし）で1回だけまとめて文字数調整リトライ**を行う（呼び出し上限到達時はスキップ、リトライは最大1回）。
+   - リトライ後も **薬機法・景表法チェック（禁止語ガード: `膀胱炎`、`腎臓病`、`健康寿命`、`治療`、`完治`、`必ず`、`絶対`、`圧倒的`、`高品質`、`first class`）** と 48〜72字の最終ガードを維持し、不適合なら不採用（既存の説明文を残し `collect_review.txt` に記録）。
+   - タグは `tags.csv` の許可キーから選定し、動物種整合と並び順を整える。根拠不足や不一致は `collect_review.txt` に出す。
 7. 公式情報から商品名が取れれば `name` に反映する。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
 8. メーカー名が取れたら `brand` 列にそのまま入れる。取れなければ空欄。
 9. `data/products.csv` に **新規追加**、または **既存 JAN の一部列を更新**する。最後に JAN 順へ並べ替えて保存する。要確認は `collect_review.txt` に書く。
+
+Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RUN` デフォルト10回/実行、404モデル除外、429クォータ超過時の高速切替など）の詳細は §3B を参照してください。
 
 画像だけ直したいときは `python3 auto_collect_all.py jan_list.csv --img-only`（または `npm run collect:img`）。名前・説明・タグは上書きしません。欠けている JAN だけリストに入れて実行してください。
 
@@ -230,21 +242,58 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 
 ## 3B. テーマからの自動収集（GitHub自動運用）
 
-1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 10件`）。
-2. ローカルで試すときは `npm run discover:auto` を実行する。
-   - Gemini Google検索連携で候補商品を探す
-   - 既存の `data/products.csv` にある商品名/JANは除外する
-   - 各候補の「単品最小容量13桁JAN」を特定し、`data/jan_list.csv` に出す
-3. そのまま `python3 auto_collect_all.py data/jan_list.csv` を実行すると、楽天APIで画像・価格を取り込んで `products.csv` を更新する。
-4. `python3 csv_to_json.py` で公開用JSONを更新する。
+`data/theme_list.txt` にテーマを書いて更新するだけで、リサーチ → 収集 → 公開用JSON生成までを全自動で行います。
 
-GitHubでは `.github/workflows/auto_discover_publish.yml` が次を自動実行します。
+### ローカルでの確認手順
 
-- `data/theme_list.txt` が更新された push:
-  - `auto_discover.py -> auto_collect_all.py data/jan_list.csv -> csv_to_json.py`
-  - 処理後に `data/theme_list.txt` を空にして自動コミット
-- `data/products.csv` が更新された push:
-  - `csv_to_json.py` のみ実行して公開データを更新
+1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 10件`、`犬 皮膚ケア フード 3件`）。件数指定はデフォルト10件・上限20件（`#` 始まりの行はコメント扱い）。
+2. ローカルで試すときは `npm run discover:auto`（`auto_discover.py`）を実行する。
+   - Gemini（Google検索連携。上限時は通常モードへフォールバック）で、楽天カタログ照合の予備候補も含め多めに候補商品を探す（既存の `data/products.csv` にある商品名・JANは除外）。
+   - **楽天優先で単品最小容量13桁JANを特定する（Gemini消費を最小化）**:
+     1. 初回リサーチでJANが付いていれば楽天 Product Search API でブランド・商品名・動物種を再検証（Gemini追加消費なし）。
+     2. 未特定なら楽天 Product Search API の段階キーワード検索で最小容量JANを特定（Gemini追加消費なし）。
+     3. 楽天だけで決まらない場合のみ、呼び出し上限の範囲内で Gemini Grounding 補完へフォールバックし、見つかったJANも楽天APIで再検証する。
+   - 特定できた未登録JANを `data/jan_list.csv` に書き出す。
+3. そのまま `python3 auto_collect_all.py data/jan_list.csv` を実行すると、楽天APIで画像・価格を取り込み、Gemini で最大5件まとめて説明文・タグ・公式URLを生成して `data/products.csv` を更新する。
+4. `python3 csv_to_json.py` で公開用JSON（`product_data.json` / `product_data_*.json` / `data_master.js`）を更新する。
+
+### 楽天フォールバック検索の犬・猫誤マッチ防止ガード
+
+`auto_discover.py` の楽天検索では、シリーズ名だけ一致する別商品や別動物種の混入を防ぐため、次の厳格ガードを入れています。
+
+- **対象動物種（犬・猫）の判定と除外**: テーマや候補商品名から `dog` / `cat` を判定し、逆の動物種が明記された候補（例: 猫テーマに対する高齢犬用フード）は、初回候補・楽天検索結果・楽天再検証・Gemini補完結果の各段階で除外します（「イヌリン」等の原材料名で誤って犬と判定しないよう区切り境界で判定）。
+- **検索クエリの動物種維持とサニタイズ**: 広めのフォールバック検索クエリにも `猫用` / `犬用` を添え、楽天APIで 400 エラーの原因になる 1文字トークンを除去します。
+- **ケア目的語の一致チェック**: 候補商品名に特定のケア目的語グループ（毛玉・腎臓・尿路・皮膚・避妊/去勢・グレインフリー・デンタル・関節・消化）が含まれる場合、楽天候補の商品名にも同グループの語が含まれることを必須にします。
+- **語句一致の厳格化**: 候補に複数語がある場合はシリーズ名1語一致だけで採用せず、「2語以上かつ過半数一致」を要求します（1語のみの場合は4文字以上）。
+
+### GitHub Actions による自動実行フロー
+
+`.github/workflows/auto_discover_publish.yml` がリポジトリへの push（または Actions タブからの手動実行 `workflow_dispatch`）をトリガーに自動で動きます。監視対象パスは `data/theme_list.txt` / `data/products.csv` / `jan_list.csv` / `data/jan_list.csv` です。
+
+- **`data/theme_list.txt` が更新された push**:
+  - `auto_discover.py` を実行して `data/jan_list.csv` を生成
+  - **新規JANが1件以上あるとき**: `auto_collect_all.py data/jan_list.csv` → `csv_to_json.py` を順に実行し、`data/theme_list.txt` を空にして自動コミット＆push
+  - **新規JANが0件のとき**: `data/theme_list.txt` は消去せず保持（原因確認や再実行をしやすくするため）
+- **`data/products.csv` が更新された push**（`data/theme_list.txt` が未変更のとき）:
+  - `csv_to_json.py` のみ実行して公開用JSON・`data_master.js` を自動コミット＆push
+
+### Gemini API の呼び出し最適化・安全ガード・課金設定の目安
+
+API のクォータ消費と想定外課金を抑えるため、コード側に次の最適化・ガードを組み込んでいます。
+
+| 仕組み | 内容 |
+|---|---|
+| **バッチ化** | `auto_collect_all.py` の説明文・タグ・公式URL生成を **最大5商品まとめて1回**（`GEMINI_COPY_BATCH_SIZE = 5`）に集約 |
+| **楽天優先JAN特定** | `auto_discover.py` は初回JANの楽天検証→楽天検索を優先し、楽天で決まらない商品だけ Gemini 補完を使う |
+| **1実行あたりの回数上限ガード** | 環境変数 `GEMINI_MAX_CALLS_PER_RUN`（**デフォルト 10回/実行**）で `auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py` 共通の上限を設定。到達後はAPIを呼ばず安全に停止する |
+| **404モデルの自動除外** | `/v1beta/models` の動的取得を含め、404（未存在）のモデルはフォールバック上限（最大3モデル）を消費せず記録して以降スキップ |
+| **クォータ超過の高速切替＆通常モードフォールバック** | 429 のうち日次・プラン上限超過（`exceeded your current quota` 等）は15秒待機リトライせず即座に次モデルへ切替（分次レート制限 RPM 429 は待機リトライ）。Google検索連携の上限到達時は通常モード（検索なし）へフォールバックし要確認フラグを付与 |
+| **文字数調整リトライは1回まで** | 説明文が 48〜72字 から外れた商品だけを対象に、通常モード（検索なし）で **1回だけまとめて** 再生成（上限到達時はスキップ、禁止語・文字数最終ガードは維持） |
+
+**Google Search Grounding を安定運用する場合の課金設定（Paid Tier）と予算アラート目安**:
+
+- Google Search Grounding（Google検索連携）は無料枠（Free Tier）の日次制限が厳しくクォータ超過になりやすいため、公式URL取得を含めて安定運用したい場合は Google Cloud Billing を紐づけた **Paid Tier（従量課金）** の設定を推奨します。
+- 万一の使いすぎを防ぐため、Google Cloud コンソールの「お支払い → 予算とアラート」で **月額予算アラート（目安: 月額 500円〜1,000円程度、50% / 90% / 100% 通知）** を設定し、コード側の `GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）と二段構えで運用してください。
 
 ---
 
@@ -305,7 +354,7 @@ GitHubでは `.github/workflows/auto_discover_publish.yml` が次を自動実行
 1. `npm run build` 時、既にタグが付いている商品の検索を助ける読み・別名として（例: `digestive` タグが付いている商品は「おなか」でも検索にヒットする）
 2. `build_report.html` の「商品名からの硬い一致」。商品名だけを見る。説明文は見ない。タグは付けない
 
-タグそのもの（バッジ表示・フィルター）は常に `products.csv` の `tags` 列に書かれているものだけが使われます。ビルドは説明文の単語からタグを提案しません。収集だけが、公式ページにも同じ語があるとき、その語をお悩みタグに使います。商品名にキーワードがあるのにタグが無い場合だけ、確認推奨が出ます。誤検知を黙らせたいときだけ `exclude_tags` へ。
+タグそのもの（バッジ表示・フィルター）は常に `products.csv` の `tags` 列に書かれているものだけが使われます。ビルドは説明文の単語からタグを提案しません。自動収集時は Gemini が公式情報をもとに `tags.csv` の許可キーから選定し、プログラム側で許可キー検証・動物種整合を行います。商品名にキーワードがあるのにタグが無い場合だけ、確認推奨が出ます。誤検知を黙らせたいときだけ `exclude_tags` へ。
 
 ### image_shops.csv（Item Search の画像で優先するショップ）
 
@@ -463,7 +512,10 @@ npm run check:links
 | `RAKUTEN_ACCESS_KEY` | JAN 収集と商品名収集（必須） |
 | `YAHOO_CLIENT_ID` | 楽天が失敗したとき、または商品名収集でカタログ画像が空のときのフォールバック |
 | `GEMINI_API_KEY` | Google検索連携つきの説明文・タグ生成、商品名起点の最小容量JAN探索、`auto_discover.py` のテーマ収集（`collect:all`、`collect:names`、`discover:auto`、`desc:helper`） |
+| `GEMINI_MAX_CALLS_PER_RUN` | （任意）1プロセスあたりの Gemini API 呼び出し回数上限。未設定時のデフォルトは **10回/実行**（`auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py` 共通の安全ガード） |
 | `FORMSPREE_FORM_ID` | 利用規約モーダルの問い合わせフォーム。`https://formspree.io/f/` の後ろのID。宛先メールは Formspree 側に置く |
+
+GitHub Actions（`.github/workflows/auto_discover_publish.yml`）を使う場合は、リポジトリの `Settings > Secrets and variables > Actions` に `GEMINI_API_KEY`、`RAKUTEN_APP_ID`、`RAKUTEN_ACCESS_KEY`、`YAHOO_CLIENT_ID` を登録しておきます。
 
 問い合わせ文面そのものは `index.html` のモーダル内です。提携状況や免責を変えるときはそこを直接編集します。
 
@@ -498,9 +550,10 @@ AI に商品 CSV を手で作らせるときは、`docs/AI_INSTRUCTIONS.md` を�
 ## 8. 開発中の確認
 
 ```bash
-npm start          # data/*.csv の変更を監視して自動ビルド
-npm run build      # 1回だけビルド（不備があると終了コード 1）
-npm test           # normalize と店員コメントのユニットテスト
+npm start                                 # data/*.csv の変更を監視して自動ビルド
+npm run build                             # 1回だけビルド（不備があると終了コード 1）
+npm test                                  # JS（normalize と店員コメント）のユニットテスト
+python3 -m unittest discover -s tests     # Python（Geminiガード・文字数リトライ・犬猫除外）のユニットテスト
 ```
 
 ブラウザで見るとき:
@@ -515,22 +568,56 @@ npm test           # normalize と店員コメントのユニットテスト
 
 ---
 
-## 9. 公開
+## 9. 公開（ブランチ・PR・マージの運用手順）
+
+### なぜ直接 `main` を触らずブランチ＋PRを使うのか
+
+このリポジトリでは **`main` ブランチの中身がそのまま本番（GitHub Pages・自動収集ワークフローの本番コード）** になります。
+
+本番の `main` を直接編集して壊さないように、**コードや仕様書などの修正は必ず「作業用ブランチ（下書きレーン）」で行い、テストと差分確認を済ませてから Pull Request（PR）をマージして初めて本番（`main`）へ反映する** 運用をとります。
+
+```
+作業用ブランチ（下書きレーン）で修正・テスト
+        ↓  git push & PR 作成
+GitHub の PR 画面で変更内容・テスト結果を確認
+        ↓  Merge pull request → Confirm merge
+main ブランチ（本番）へ反映・GitHub Pages に公開
+        ↓  Delete branch（任意・推奨）
+使い終わった作業用ブランチを削除して整理
+```
+
+### 1) 変更前のビルドとテスト
 
 ```bash
 npm run build
+npm test
+python3 -m unittest discover -s tests
 ```
 
-データ不備があるとここで止まります。通ったら **自分で** 載せるファイルを確認してから送ってください。
+データ不備があると `npm run build` の時点で止まります。通ったら **自分で** 載せるファイルを確認します。
+
+### 2) 作業用ブランチで commit & push
 
 ```bash
-git status          # 載せるファイルを確認する（関係ない変更が混ざっていないか）
+git checkout -b 作業用ブランチ名     # 例: fix/update-docs
+git status                          # 載せるファイルを確認（関係ない変更が混ざっていないか）
 git add 載せるファイル
 git commit -m "メッセージ"
-git push
+git push -u origin 作業用ブランチ名
 ```
 
 `git add .` で全部まとめて載せるのは避けてください。誤ったファイルも乗ります。`git push --force` も使わないでください。`npm run deploy` という別名は使いません（中身が `build` と同じだったため）。
+
+### 3) GitHub 上での PR 確認・マージ手順（本番反映）
+
+作業用ブランチを push（または AI エージェントが PR を作成）した時点では、まだ本番（`main`）には反映されていません。GitHub の PR ページを開き、次の手順で本番へ反映します。
+
+1. PR ページの **Files changed** タブで変更内容に問題がないか確認する（必要ならテストやチェックが緑になっていることも確認）。
+2. PR ページ下部の緑色の **`Merge pull request`** ボタンをクリックする。
+3. 確認用の **`Confirm merge`** ボタンをクリックする。これで変更が `main`（本番）へ取り込まれ、GitHub Pages や自動収集ワークフローに反映されます。
+4. マージ完了後に表示される **`Delete branch`** ボタンを押して、使い終わった作業用ブランチを削除して構いません（履歴は `main` 側にすべて残るため、削除しても変更内容は消えません。ブランチ一覧がすっきりします）。
+
+> **補足**: 日常の `data/theme_list.txt` の追記や `data/products.csv` の軽い更新など、GitHub Actions（`.github/workflows/auto_discover_publish.yml`）を直接走らせたい場合は `main` への push で自動収集・ビルドが実行されます。スクリプト改修や設定・仕様書変更は必ず作業用ブランチ＋PR経由で安全に反映してください。
 
 独自ドメインの手順は `README.md` の「カスタムドメインの導入手順」です。ドメインを変えたら `index.html` の canonical と `main.js` の `authorizedDomains` を更新します。お気に入り（localStorage）はドメインが変わると消えます。
 

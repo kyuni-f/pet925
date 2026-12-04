@@ -53,9 +53,10 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `comment_logic.js` | 店員コメントと、検索画面の「よく検索されているワード」をどれにするか決めるロジック。検索欄の語から cond タグ解説へ結ぶ処理も含む。 |
 | `data_master.js` | タグ、カテゴリ、`tagKeywords`、`searchAliases`、キーワードチップ、店員コメント、よく検索されているワード、問い合わせ用の `FORMSPREE_FORM_ID`。**ビルドが生成する。手編集しない。** |
 | `csv_to_json.py` | ビルド本体。CSV → JSON、検品。画像は取らない。 |
-| `auto_collect_all.py` | JANから画像と商品名を取り、公式ページをもとに説明文とタグを付けて `products.csv` を更新する。 |
+| `auto_collect_all.py` | JANから画像と商品名を取り、最大5件バッチの Gemini（Google検索連携＋通常モードフォールバック）で 55〜65字目安（最終48〜72字ガード・範囲外のみ1回まとめて文字数リトライ・禁止語チェック付き）の説明文・タグ・公式URL候補を付けて `products.csv` を更新する。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。 |
 | `collect_from_names.py` | ブランドと商品名から収集する。楽天検索は1商品1回。終わると確認ページが開く。 |
-| `auto_discover.py` | `data/theme_list.txt` からテーマを読み、GeminiのGoogle検索連携で未登録商品の最小容量JANを探して `data/jan_list.csv` へ出す。 |
+| `auto_discover.py` | `data/theme_list.txt` からテーマを読み、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini 補完）で最小容量JANを `data/jan_list.csv` へ出す。 |
+| `.github/workflows/auto_discover_publish.yml` | GitHub Actions の自動運用定義。`data/theme_list.txt` 更新 push で探索→収集→ビルド→自動コミット（新規JAN 0件時は `theme_list.txt` を保持）。`data/products.csv` 更新 push でビルドのみ自動実行。 |
 | `check_links.py` | `img` と `a8` の URL が生きているか確認する。ビルドには使わない。CSV は書き換えない。 |
 | `build_report.html` | `npm run build` のたびに上書きされる確認用レポート。データ不備・必須タグ欠け・タグの矛盾・商品名からの硬い一致・お悩みタグなし（aliases.csv の当たり付き）を色分けして表示。JAN形式などはターミナル。説明文の単語ではタグを提案しない。`products.csv`/ODS は書き換えない。Git管理外（`.gitignore`）。ブラウザで開く。 |
 | `check_links_report.html` | `npm run check:links` のたびに上書きされる確認用レポート。切れ・要確認をJAN/商品名付きの表で表示。Git管理外（`.gitignore`）。ブラウザで開く。 |
@@ -187,9 +188,13 @@ CSV の列の意味:
 | **Git** | 変更履歴。いつ何を直したか残す。 |
 | **リポジトリ** | このプロジェクト一式。今は GitHub の `kyuni-f/pet925`。 |
 | **commit** | 「この時点のスナップショット」を記録すること。 |
-| **push** | 手元の commit を GitHub に送る。これが公開につながる。 |
-| **GitHub Pages** | GitHub 上のファイルをウェブサイトとして出すサービス。**このリポジトリでは中身をそのまま出す。** サーバー側で CSV からビルドし直す工程（GitHub Actions）は無い。 |
-| **GitHub Actions / CI** | push のたびにサーバーでテストやビルドを走らせる仕組み。このリポジトリには無い。それが無いのに生成 JSON を Git から外すと、公開サイトに商品データが届かない。 |
+| **push** | 手元の commit を GitHub に送る。作業用ブランチへ push した段階ではまだ本番（`main`）には反映されない。 |
+| **作業用ブランチ（下書きレーン）** | 本番（`main`）を直接壊さないために作る作業用の枝。ここで修正・テストを行い、問題なければ PR を作って本番へ取り込む。 |
+| **PR（Pull Request）** | 作業用ブランチの変更を本番（`main`）へ取り込むための確認依頼画面。差分やテスト結果を確認してからマージする。 |
+| **マージ（Merge）** | GitHub の PR 画面で `Merge pull request` → `Confirm merge` を押し、作業用ブランチの変更を `main`（本番）へ正式に反映すること。 |
+| **ブランチ削除（Delete branch）** | マージ完了後に使い終わった作業用ブランチを消して整理すること。変更履歴は `main` 側に残るため削除して問題ない。 |
+| **GitHub Pages** | GitHub 上の `main` ブランチのファイルをウェブサイトとして出すサービス。**リポジトリ上の生成済み JSON / `data_master.js` をそのまま配信する**ため、生成 JSON も Git に含める。 |
+| **GitHub Actions / CI** | push や手動実行をきっかけに GitHub 側で自動処理する仕組み。このリポジトリでは `.github/workflows/auto_discover_publish.yml` が `data/theme_list.txt` / `data/products.csv` 更新時の自動収集・ビルド・自動コミットを行う。 |
 | **`.gitignore`** | Git に入れないファイルのリスト。今は `.env` と `node_modules` など。`*.json` や `product_data.json` は入れない（公開に必要。`package.json` まで消える）。 |
 | **APIキー** | 楽天・Gemini などを使うためのパスワード相当。`.env` に置く。サイトの JS には出さない。`desc_helper` も HTML からは呼ばず、ローカル Python だけが読む。 |
 | **ブックマークレット** | ブックマークバーに置く短い JavaScript。旧来の「楽天ページから CSV 1行／画像取得」用はリポジトリに無い。現行は `desc_helper` 用。**先に `npm run desc:helper` を起動**し、公式ページ上で押す。サーバーが止まっていると「接続が拒否されました」になる。手順は `docs/MANUAL.md` §2。 |
@@ -221,7 +226,7 @@ CSV の列の意味:
 |---|---|
 | **DRY** | Don't Repeat Yourself。同じ処理を2箇所に書かない。`common.js` / `pet_utils.py` が典型。 |
 | **リファクタリング** | 動きは変えず、読みやすく直すこと。 |
-| **ユニットテスト** | 小さな関数単体のテスト。`tests/`、`npm test`（Jest）。今は `common.js` と `comment_logic.js` だけ。全ファイルには書かない。 |
+| **ユニットテスト** | 小さな関数単体のテスト。JS 側は `tests/` で `npm test`（Jest：`common.js` と `comment_logic.js`）、Python 側は `tests/test_gemini_and_discover.py` で `python3 -m unittest discover -s tests`（Gemini 安全ガード・文字数リトライ・犬猫誤マッチ防止）。全ファイルには書かない。 |
 | **テストスイート** | テストファイル1つ分。`npm test` の `Test Suites: 2` はファイルが2つ、という意味。 |
 | **テストケース** | 個々の確認項目。今は42件（`normalize` 7、種類枠 5、店員コメント・よく検索されているワード 30）。スイート数よりこちらが「何を守っているか」。 |
 | **モック** | 本物の代わりに用意する偽物（画面、API、Worker）。増やすとテスト自体が壊れやすいので、このサイトでは DOM や外部 API までモックしない。 |
@@ -248,7 +253,7 @@ CSV の列の意味:
 | Item Search で優先するショップを足したい | `data/image_shops.csv` にショップIDの行を足す（上ほど優先） → 次回の `collect`。ビルド不要 |
 | ビルドの確認推奨・エラーを全件見たい | `npm run build` 後に `build_report.html` をブラウザで開く。JAN形式などはターミナル全件。必須欠け等はターミナル先頭10件 |
 | リンク切れ・要確認を全件見たい | `npm run check:links` 後に `check_links_report.html` をブラウザで開く |
-| 公開したい | `npm run build` → `git status` → commit / push。手順は `docs/MANUAL.md` §9 |
+| 公開したい | `npm run build`・テスト確認 → 作業用ブランチへ commit / push → PR 作成・マージ（`Merge pull request` → `Confirm merge`）。手順は `docs/MANUAL.md` §9 |
 | SNS シェア用の画像を変えたい | リポジトリ直下の `og-image.jpg` を差し替えて commit / push |
 | 問い合わせを有効にしたい / 届き先を変えたい | `.env` の `FORMSPREE_FORM_ID` と Formspree 管理画面。手順は `docs/MANUAL.md` §7 |
 | エディタの「問題」がたくさん出る | 実行エラーとは限らない。`jsconfig.json` と、ファイル先頭の `// @ts-check`。用語は後半の「型チェック」 |
@@ -574,7 +579,7 @@ Python と JS の対応（同じことをするとき）:
 | **`git add .`** | 今フォルダの変更を全部載せる。関係ない編集や誤って置いたファイルも乗るので、このサイトでは使わない。ファイルを選んで `git add` する。 |
 | **force push** | `git push --force`。GitHub 側の履歴を上書きする。競合の定番対処ではない。**使わない。** 詰まったら `git pull` して中身を見て直す。 |
 | **差分（diff）** | 何が変わったか。 |
-| **ブランチ** | 作業の枝。このリポジトリは主に `main`。 |
+| **ブランチ** | 作業の枝。本番は `main`、コードや仕様書の修正は作業用ブランチ（下書きレーン）で行い、PR をマージして `main` へ反映する。マージ後の作業用ブランチは削除してよい。 |
 | **origin** | GitHub 側の別名。 |
 | **コンフリクト** | 同じ場所を別々に直して衝突すること。`git push --force` では解消しない。 |
 | **npm** | Node.js 用のパッケージ管理。`package.json` を読む。 |
@@ -601,9 +606,10 @@ Python と JS の対応（同じことをするとき）:
 | **ReferenceError: xxx is not defined** | その名前がまだ無い | 読み込み順、タイプミス、ビルド前の `data_master.js` |
 | **TypeError: Cannot read properties of null** | 無いものに `.` で触った | `getElementById` が失敗（id のスペルミス） |
 | **SyntaxError** | 書き方が壊れている | 括弧の閉じ忘れ、カンマ不足 |
-| **404** | ファイルが無い | パス間違い、まだビルドしていない |
+| **404** | ファイルやモデルが無い | パス間違い、ビルド漏れ。Gemini の404モデルはフォールバック枠を消費せず自動で除外・スキップされる |
 | **403** | 権限がない | API キーやドメイン制限 |
-| **503** | 相手が混んでいる | Gemini / 楽天。収集の Gemini は 503 と 429 を最大2回送り直す。それでも失敗した商品は既存の説明文を残す |
+| **429** | API の回数上限・クォータ超過 | Gemini の日次・プラン上限超過（`exceeded your current quota` 等）は待機せず高速で別モデルへ切替（さらに上限時は通常モードへフォールバック）。分次レート制限（RPM）は待機して再試行。Google検索連携を安定運用するには Paid Tier 設定と予算アラートを推奨（`docs/MANUAL.md` §3B） |
+| **503** | 相手が混んでいる | Gemini / 楽天。収集の Gemini は 500/503 で短い待機後に再試行し、失敗した商品は既存の説明文を残す |
 | **CORS error** | ブラウザが通信を止めた | ローカルの開き方、API 側の許可設定 |
 | **ENOENT** | ファイルが見つからない（Python/Node） | パスや作業ディレクトリが違う |
 | **Module not found** | 部品が無い | `npm install` 忘れ |
