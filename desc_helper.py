@@ -34,7 +34,8 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 FACT_CHAR_LIMIT = 1800
 FETCH_BYTE_LIMIT = 500_000
-GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+GEMINI_MODEL = (get_env_value("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
 
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 
