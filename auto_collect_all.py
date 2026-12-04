@@ -38,6 +38,11 @@ from desc_helper import fetch_url_facts
 from pet_utils import (
     normalize_text,
     normalize_jan,
+    compact_norm,
+    detect_species,
+    resolve_target_species,
+    has_opposite_species,
+    care_features_match,
     get_env_value,
     load_dict_rows,
     RAKUTEN_REQUEST_HEADERS,
@@ -342,13 +347,16 @@ def unwrap_product_entry(entry):
     return product if isinstance(product, dict) else None
 
 
-def pick_product(products, jan):
-    """JAN一致の製品を優先し、その中で画像があるものを選ぶ。一致が無いときは先頭のみ。"""
+def pick_product(products, jan, exact_only=False):
+    """JAN一致の製品を優先し、その中で画像があるものを選ぶ。exact_only=False のときのみ先頭へフォールバック。"""
     parsed = [p for p in (unwrap_product_entry(e) for e in products) if p]
     if not parsed:
         return None
-    exact = [p for p in parsed if str(p.get("productCode") or "") == jan]
-    pool = exact or parsed[:1]
+    norm_jan = normalize_jan(jan)
+    exact = [p for p in parsed if normalize_jan(p.get("productCode") or "") == norm_jan]
+    pool = exact if exact_only else (exact or parsed[:1])
+    if not pool:
+        return None
     pool.sort(key=lambda p: 1 if product_image_url(p) else 0, reverse=True)
     return pool[0]
 
@@ -357,6 +365,7 @@ def product_to_result(product):
     if not product:
         return None
     return {
+        "productCode": normalize_jan(product.get("productCode") or ""),
         "name": product.get("productName") or product.get("productTitle") or product.get("title"),
         "makerName": product.get("makerName"),
         "brandName": product.get("brandName"),
@@ -472,10 +481,11 @@ def _product_search_request(jan, use_product_code):
     )
 
 
-def fetch_product_search_v2(jan):
+def fetch_product_search_v2(jan, exact_jan_only=False):
     """
     楽天Product Search API (v2) から全情報を一度に取得する。
     戻り値: {
+      "productCode": "13桁JAN",
       "name": "商品名",
       "makerName": "メーカー名",
       "brandName": "ブランド名",
@@ -488,21 +498,25 @@ def fetch_product_search_v2(jan):
         return None
     try:
         resp = _product_search_request(jan, use_product_code=True)
-        products = []
+        product = None
         if resp.status_code == 200:
             data = resp.json()
             products = data.get("Products") or []
+            if isinstance(products, list) and products:
+                product = pick_product(products, jan, exact_only=exact_jan_only)
         elif resp.status_code == 429:
             print(f"  ⚠️ Product Search API レート制限: JAN {jan}")
             return None
         elif resp.status_code not in (400, 404):
             print(f"  ⚠️ Product Search API エラー {resp.status_code}: JAN {jan}")
 
-        if not products:
+        if not product:
             resp = _product_search_request(jan, use_product_code=False)
             if resp.status_code == 200:
                 data = resp.json()
                 products = data.get("Products") or []
+                if isinstance(products, list) and products:
+                    product = pick_product(products, jan, exact_only=exact_jan_only)
             elif resp.status_code == 429:
                 print(f"  ⚠️ Product Search API レート制限: JAN {jan}")
                 return None
@@ -510,9 +524,6 @@ def fetch_product_search_v2(jan):
                 print(f"  ⚠️ Product Search API エラー {resp.status_code}: JAN {jan}")
                 return None
 
-        if not isinstance(products, list) or not products:
-            return None
-        product = pick_product(products, jan)
         result = product_to_result(product)
         if result and result.get("name"):
             return result
@@ -1260,23 +1271,30 @@ def _ordered_allowed_tags(raw_tags, allowed_tags):
     return ordered
 
 
-def _name_similarity_for_validation(query_name, candidate_name):
-    left = normalize_text(WEIGHT_RE.sub(" ", query_name or ""))
-    right = normalize_text(WEIGHT_RE.sub(" ", candidate_name or ""))
-    if not left or not right:
-        return 0.0
-    if (len(left) >= 4 and left in right) or (len(right) >= 4 and right in left):
-        return 1.0
-    return SequenceMatcher(None, left, right).ratio()
-
-
-def validate_jan_with_rakuten(brand, query_name, jan, min_ratio=0.62):
-    """Geminiが特定したJANを楽天再照会し、ブランド/商品名が近いかを検証する。"""
-    prod = fetch_product_search_v2(jan)
+def validate_jan_with_rakuten(brand, query_name, jan, target_species="", theme=""):
+    """Geminiが特定したJANを楽天再照会し、JAN完全一致・動物種・ブランド・ケア目的を検証する。"""
+    norm_jan = normalize_jan(jan or "")
+    if not (norm_jan.isdigit() and len(norm_jan) == 13):
+        return None, "有効な13桁JANではありません"
+    prod = fetch_product_search_v2(norm_jan, exact_jan_only=True)
     if not prod or not prod.get("name"):
-        return None, "楽天でJANを再照会できませんでした"
+        return None, "楽天でJAN完全一致の商品が見つかりませんでした"
+    returned_jan = normalize_jan(prod.get("productCode") or "")
+    if returned_jan != norm_jan:
+        return None, "楽天のJANコードが一致しませんでした"
+
     candidate_name = prod.get("name") or ""
-    brand_blob = normalize_text(
+    resolved_species = target_species or resolve_target_species(theme=theme, name=query_name)
+    if resolved_species:
+        species_blob = (
+            candidate_name
+            if detect_species(candidate_name)
+            else f"{candidate_name} {prod.get('brandName') or ''}"
+        )
+        if has_opposite_species(species_blob, resolved_species):
+            return None, "対象動物種と逆の動物種の商品です"
+
+    brand_blob = compact_norm(
         " ".join(
             [
                 str(prod.get("makerName") or ""),
@@ -1285,16 +1303,25 @@ def validate_jan_with_rakuten(brand, query_name, jan, min_ratio=0.62):
             ]
         )
     )
-    want_brand = normalize_text(brand or "")
+    want_brand = compact_norm(brand or "")
     if want_brand and want_brand not in brand_blob:
         return None, "ブランド一致が確認できませんでした"
-    ratio = _name_similarity_for_validation(query_name, candidate_name)
-    if ratio < min_ratio:
-        return None, f"商品名の一致度が低いです ({ratio:.2f})"
+
+    care_query = f"{theme or ''} {query_name or ''}".strip()
+    care_candidate = f"{candidate_name} {prod.get('brandName') or ''} {prod.get('description') or ''}"
+    if care_query and not care_features_match(care_query, care_candidate):
+        return None, "ケア目的が一致しませんでした"
     return prod, ""
 
 
-def find_smallest_jan_with_gemini_grounding(brand, name, exclude_jans=None, exclude_names=None):
+def find_smallest_jan_with_gemini_grounding(
+    brand,
+    name,
+    exclude_jans=None,
+    exclude_names=None,
+    theme="",
+    target_species="",
+):
     exclude_jans = sorted({j for j in (exclude_jans or set()) if j})
     exclude_names = sorted({n for n in (exclude_names or set()) if n})
     prompt = f"""あなたは日本国内の商品リサーチ担当です。
@@ -1316,7 +1343,13 @@ Google検索連携を使い、次の商品条件に一致する単品商品の�
         return {"jan": "", "reason": "13桁JANを特定できませんでした"}
     if jan in exclude_jans:
         return {"jan": "", "reason": "既存JANと重複しました"}
-    verified, verify_reason = validate_jan_with_rakuten(brand, name, jan)
+    verified, verify_reason = validate_jan_with_rakuten(
+        brand,
+        name,
+        jan,
+        target_species=target_species,
+        theme=theme,
+    )
     if not verified:
         return {"jan": "", "reason": f"JAN検証に失敗: {verify_reason}"}
     return {

@@ -650,7 +650,7 @@ def collect_one(brand, name, allowed_tags, existing_rows, existing_index, fieldn
                 )
                 jan = fallback.get("jan") or ""
                 if jan:
-                    gemini_data = fetch_product_search_v2(jan) or {}
+                    gemini_data = fetch_product_search_v2(jan, exact_jan_only=True) or {}
                     if gemini_data.get("name"):
                         chosen = {
                             "productCode": jan,
