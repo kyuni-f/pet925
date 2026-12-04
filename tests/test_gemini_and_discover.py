@@ -645,5 +645,197 @@ class TestRakutenSpeciesAndFallbackMatching(unittest.TestCase):
             auto_collect_all.reset_gemini_runtime_state()
 
 
+class TestRakutenJanValidation(unittest.TestCase):
+    def setUp(self):
+        self._orig_app_id = auto_collect_all.RAKUTEN_APP_ID
+        self._orig_access_key = auto_collect_all.RAKUTEN_ACCESS_KEY
+        auto_collect_all.RAKUTEN_APP_ID = "test-app-id"
+        auto_collect_all.RAKUTEN_ACCESS_KEY = "test-access-key"
+
+    def tearDown(self):
+        auto_collect_all.RAKUTEN_APP_ID = self._orig_app_id
+        auto_collect_all.RAKUTEN_ACCESS_KEY = self._orig_access_key
+
+    def test_exact_jan_accepts_long_rakuten_name_with_low_string_similarity(self):
+        """JAN完全一致・動物種一致・ブランド一致・ケア目的一致なら、楽天の長文商品名でも採用する。"""
+        cases = [
+            (
+                "ヒルズ",
+                "サイエンスダイエット 毛玉ケア",
+                "0052742352909",
+                {
+                    "productCode": "52742352909",
+                    "productName": "ヒルズ サイエンス・ダイエット キャットフード 毛玉軽減 アダルト 1〜6歳 成猫用 チキン 1.8kg",
+                    "makerName": "日本ヒルズ・コルゲート",
+                    "brandName": "サイエンス・ダイエット",
+                    "productDescription": "食物繊維配合で毛玉の排出を軽減",
+                    "mediumImageUrl": "https://r.r10s.jp/hills.jpg",
+                },
+            ),
+            (
+                "ピュリナ ワン",
+                "室内飼い猫用 インドアキャット 毛玉ケア",
+                "4902201210942",
+                {
+                    "productCode": "4902201210942",
+                    "productName": "ピュリナワン キャット 室内飼い猫用 インドアキャット 1歳以上 チキン 800g",
+                    "makerName": "ネスレ日本",
+                    "brandName": "ピュリナワン",
+                    "productDescription": "天然の食物繊維を配合し毛玉ケアに配慮した総合栄養食",
+                    "mediumImageUrl": "https://r.r10s.jp/purina.jpg",
+                },
+            ),
+        ]
+        for brand, query_name, jan, product_entry in cases:
+            with self.subTest(brand=brand, jan=jan):
+                resp = FakeResponse(200, {"Products": [{"Product": product_entry}]})
+                with patch("auto_collect_all._product_search_request", return_value=resp):
+                    prod, err = auto_collect_all.validate_jan_with_rakuten(
+                        brand,
+                        query_name,
+                        jan,
+                        target_species="cat",
+                        theme="猫 毛玉ケア フード 2件",
+                    )
+                self.assertEqual(err, "")
+                self.assertIsNotNone(prod)
+                self.assertEqual(prod["productCode"], jan)
+
+    def test_exact_jan_rejects_non_exact_rakuten_keyword_fallback(self):
+        """楽天が別JANの先頭候補しか返さない場合は、JAN完全一致しないため不採用にする。"""
+        wrong_jan_product = {
+            "productCode": "4902201999999",
+            "productName": "ピュリナワン キャット 毛玉ケア チキン 800g",
+            "makerName": "ネスレ日本",
+            "brandName": "ピュリナワン",
+            "mediumImageUrl": "https://r.r10s.jp/wrong.jpg",
+        }
+        empty_resp = FakeResponse(200, {"Products": []})
+        keyword_resp = FakeResponse(200, {"Products": [{"Product": wrong_jan_product}]})
+
+        with patch(
+            "auto_collect_all._product_search_request",
+            side_effect=[empty_resp, keyword_resp],
+        ):
+            prod, err = auto_collect_all.validate_jan_with_rakuten(
+                "ピュリナワン",
+                "インドアキャット 毛玉ケア",
+                "4902201210942",
+                target_species="cat",
+                theme="猫 毛玉ケア フード 2件",
+            )
+        self.assertIsNone(prod)
+        self.assertIn("JAN完全一致", err)
+
+        # デフォルトの fetch_product_search_v2(exact_jan_only=False) は従来通り先頭候補フォールバックを維持
+        with patch(
+            "auto_collect_all._product_search_request",
+            side_effect=[empty_resp, keyword_resp],
+        ):
+            fallback_prod = auto_collect_all.fetch_product_search_v2("4902201210942")
+        self.assertIsNotNone(fallback_prod)
+        self.assertEqual(fallback_prod["productCode"], "4902201999999")
+
+    def test_validate_jan_rejects_opposite_species_brand_and_care_mismatches(self):
+        """JAN完全一致でも、逆動物種・別ブランド・ケア目的不一致は確実に除外する。"""
+        # 1) 逆動物種（猫テーマに犬用）
+        dog_prod = {
+            "productCode": "0052742015248",
+            "name": "ヒルズ サイエンス・ダイエット シニアプラス 7歳以上 高齢犬用 毛玉ケア 1.4kg",
+            "makerName": "日本ヒルズ・コルゲート",
+            "brandName": "サイエンス・ダイエット",
+            "description": "",
+        }
+        with patch("auto_collect_all.fetch_product_search_v2", return_value=dog_prod):
+            prod, err = auto_collect_all.validate_jan_with_rakuten(
+                "ヒルズ",
+                "サイエンスダイエット 毛玉ケア",
+                "0052742015248",
+                target_species="cat",
+                theme="猫 毛玉ケア フード 2件",
+            )
+        self.assertIsNone(prod)
+        self.assertIn("動物種", err)
+
+        # 2) 別ブランド
+        other_brand_prod = {
+            "productCode": "3182550721394",
+            "name": "ロイヤルカナン ヘアボール ケア 猫用 400g",
+            "makerName": "ロイヤルカナン",
+            "brandName": "ロイヤルカナン",
+            "description": "毛玉が気になる成猫用",
+        }
+        with patch("auto_collect_all.fetch_product_search_v2", return_value=other_brand_prod):
+            prod, err = auto_collect_all.validate_jan_with_rakuten(
+                "ヒルズ",
+                "サイエンスダイエット 毛玉ケア",
+                "3182550721394",
+                target_species="cat",
+                theme="猫 毛玉ケア フード 2件",
+            )
+        self.assertIsNone(prod)
+        self.assertIn("ブランド", err)
+
+        # 3) ケア目的不一致（毛玉ケアに対して腎臓ケアのみの商品）
+        wrong_care_prod = {
+            "productCode": "0052742000123",
+            "name": "ヒルズ サイエンス・ダイエット シニア 11歳以上 高齢猫用 チキン 1.8kg",
+            "makerName": "日本ヒルズ・コルゲート",
+            "brandName": "サイエンス・ダイエット",
+            "description": "高齢猫の腎臓と下部尿路の健康維持に配慮",
+        }
+        with patch("auto_collect_all.fetch_product_search_v2", return_value=wrong_care_prod):
+            prod, err = auto_collect_all.validate_jan_with_rakuten(
+                "ヒルズ",
+                "サイエンスダイエット 毛玉ケア",
+                "0052742000123",
+                target_species="cat",
+                theme="猫 毛玉ケア フード 2件",
+            )
+        self.assertIsNone(prod)
+        self.assertIn("ケア目的", err)
+
+    def test_auto_discover_main_accepts_hinted_jan_via_exact_validation(self):
+        """初回リサーチのhinted_janが3点検証を通過すれば、追加の楽天検索・Gemini補完なしで採用される。"""
+        auto_collect_all.reset_gemini_runtime_state()
+        orig_max = auto_collect_all.GEMINI_MAX_CALLS_PER_RUN
+        orig_key = auto_collect_all.GEMINI_API_KEY
+        written = []
+        try:
+            auto_collect_all.GEMINI_API_KEY = "test-api-key"
+            auto_collect_all.GEMINI_MAX_CALLS_PER_RUN = 10
+            exact_prod = {
+                "productCode": "0052742352909",
+                "name": "ヒルズ サイエンス・ダイエット キャットフード 毛玉軽減 アダルト 1〜6歳 成猫用 チキン 1.8kg",
+                "makerName": "日本ヒルズ・コルゲート",
+                "brandName": "サイエンス・ダイエット",
+                "description": "食物繊維で毛玉の排出をサポート",
+                "image": "https://r.r10s.jp/hills.jpg",
+            }
+            with patch("auto_discover.load_themes", return_value=["猫 毛玉ケア フード 1件"]), \
+                 patch("auto_discover.load_existing_products", return_value=(set(), set())), \
+                 patch(
+                     "auto_discover.discover_products_by_theme",
+                     return_value=(
+                         [{"brand": "ヒルズ", "name": "サイエンスダイエット 毛玉ケア", "jan": "0052742352909"}],
+                         "",
+                     ),
+                 ), \
+                 patch("auto_collect_all.fetch_product_search_v2", return_value=exact_prod), \
+                 patch("auto_discover.find_smallest_jan_via_rakuten") as mock_rakuten_kw, \
+                 patch("auto_discover.find_smallest_jan_with_gemini_grounding") as mock_gemini_jan, \
+                 patch("auto_discover.write_jan_list", side_effect=lambda _p, jans: written.extend(jans)), \
+                 patch("auto_discover.time.sleep"):
+                auto_discover.main()
+
+            self.assertEqual(written, ["0052742352909"])
+            mock_rakuten_kw.assert_not_called()
+            mock_gemini_jan.assert_not_called()
+        finally:
+            auto_collect_all.GEMINI_MAX_CALLS_PER_RUN = orig_max
+            auto_collect_all.GEMINI_API_KEY = orig_key
+            auto_collect_all.reset_gemini_runtime_state()
+
+
 if __name__ == "__main__":
     unittest.main()

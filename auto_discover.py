@@ -11,7 +11,17 @@ import os
 import re
 import time
 
-from pet_utils import normalize_jan, normalize_text, load_dict_rows
+from pet_utils import (
+    CARE_FEATURE_GROUPS,
+    care_features_match,
+    compact_norm,
+    detect_species,
+    has_opposite_species,
+    load_dict_rows,
+    normalize_jan,
+    normalize_text,
+    resolve_target_species,
+)
 from auto_collect_all import (
     WEIGHT_RE,
     _gemini_json,
@@ -44,74 +54,9 @@ _GENERIC_QUERY_TOKENS = {
     "犬", "犬用", "ドッグ", "ドッグフード", "猫", "猫用", "キャット", "キャットフード",
     "フード", "ドライ", "ドライフード", "ウェット", "食事療法食", "療法食", "総合栄養食",
 }
-# 「イヌリン」等の原材料名での誤判定を避けるため、単独の「イヌ」は区切り文字または「イヌ用」等で判定する
-_DOG_SPECIES_RE = re.compile(
-    r"犬|ドッグ|パピー|ワンチャン|ワンコ|イヌ用|コイヌ|ケイナイン|"
-    r"(?:^|[\s・/／\-‐―()（）【】\[\],、])イヌ(?:$|[\s・/／\-‐―()（）【】\[\],、])|"
-    r"(?<![a-z])(?:dog|dogs|puppy|canine)(?![a-z])"
-)
-_CAT_SPECIES_RE = re.compile(
-    r"猫|キャット|キトン|ネコ|ニャン|フィーライン|"
-    r"(?<![a-z])(?:cat|cats|kitten|feline)(?![a-z])"
-)
-_CARE_FEATURE_GROUPS = (
-    ("毛玉", "ヘアボール", "ヘアーボール"),
-    ("腎臓", "リナール", "キドニー"),
-    ("尿路", "尿石", "ユリナリー", "ストルバイト"),
-    ("皮膚", "スキン", "ダーマ", "被毛"),
-    ("避妊", "去勢", "ステアライズド"),
-    ("グレインフリー", "穀物不使用", "穀類不使用"),
-    ("デンタル", "歯石", "歯垢", "オーラル"),
-    ("関節", "モビリティ"),
-    ("消化", "胃腸", "お腹", "センシティブ"),
-)
-
-
-def detect_species(text):
-    """テキストから対象動物種 ('dog' / 'cat' / '') を判定する。両方含む場合は '' を返す。"""
-    norm = normalize_text(text)
-    if not norm:
-        return ""
-    has_dog = bool(_DOG_SPECIES_RE.search(norm))
-    has_cat = bool(_CAT_SPECIES_RE.search(norm))
-    if has_dog and not has_cat:
-        return "dog"
-    if has_cat and not has_dog:
-        return "cat"
-    return ""
-
-
-def resolve_target_species(theme="", name=""):
-    """テーマまたは候補商品名から対象動物種 ('dog' / 'cat' / '') を決める。"""
-    theme_species = detect_species(theme)
-    if theme_species:
-        return theme_species
-    return detect_species(name)
-
-
-def has_opposite_species(text, target_species):
-    """target_species ('dog' or 'cat') に対して逆の動物種が明記されている場合は True。"""
-    if target_species not in ("dog", "cat"):
-        return False
-    candidate_species = detect_species(text)
-    return bool(candidate_species and candidate_species != target_species)
-
-
-def _compact_norm(text):
-    norm = normalize_text(text)
-    return re.sub(r"[\s・/／\-‐―()（）【】\[\],、&＆]+", "", norm)
-
-
-def _care_features_match(query_name, candidate_name):
-    """候補商品名に明確なケア目的語がある場合、楽天候補にも同グループの語が含まれることを要求する。"""
-    q_norm = normalize_text(query_name)
-    c_norm = normalize_text(candidate_name)
-    for group in _CARE_FEATURE_GROUPS:
-        norm_group = tuple(normalize_text(term) for term in group)
-        if any(term in q_norm for term in norm_group):
-            if not any(term in c_norm for term in norm_group):
-                return False
-    return True
+_CARE_FEATURE_GROUPS = CARE_FEATURE_GROUPS
+_compact_norm = compact_norm
+_care_features_match = care_features_match
 
 
 def parse_theme_limit(theme, default=DEFAULT_THEME_LIMIT, max_limit=MAX_THEME_LIMIT):
@@ -423,13 +368,18 @@ def main():
                 if hinted_jan in seen_jans:
                     print(f"      ⏭️ 重複JANを除外: {hinted_jan}")
                     continue
-                verified, _verify_err = validate_jan_with_rakuten(brand, name, hinted_jan)
+                verified, verify_err = validate_jan_with_rakuten(
+                    brand,
+                    name,
+                    hinted_jan,
+                    target_species=target_species,
+                    theme=theme,
+                )
                 if verified:
-                    if has_opposite_species(verified.get("name") or "", target_species):
-                        print(f"      ⏭️ 楽天検証結果が逆の動物種のため除外: {verified.get('name')}")
-                    else:
-                        jan = hinted_jan
-                        via = "初回JAN+楽天検証"
+                    jan = hinted_jan
+                    via = "初回JAN+楽天検証"
+                elif verify_err:
+                    print(f"      [初回JAN検証] {verify_err}")
 
             # 2) 楽天キーワード検索で最小容量JANを特定（Gemini追加消費なし）
             if not jan:
@@ -456,6 +406,8 @@ def main():
                     name,
                     exclude_jans=seen_jans,
                     exclude_names=candidate_names,
+                    theme=theme,
+                    target_species=target_species,
                 )
                 jan = found.get("jan") or ""
                 if not jan:
