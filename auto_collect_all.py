@@ -91,6 +91,25 @@ GEMINI_FALLBACK_MODELS = (
     "gemini-3.5-flash",
 )
 GEMINI_MAX_FALLBACK_MODELS = 3
+DEFAULT_GEMINI_MAX_CALLS_PER_RUN = 10
+
+
+def _parse_int_env(name, default, min_value=0):
+    raw = get_env_value(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(min_value, value)
+
+
+GEMINI_MAX_CALLS_PER_RUN = _parse_int_env(
+    "GEMINI_MAX_CALLS_PER_RUN",
+    DEFAULT_GEMINI_MAX_CALLS_PER_RUN,
+    min_value=0,
+)
 GEMINI_COPY_BATCH_SIZE = 5
 OFFICIAL_PAGE_LIMIT = 2
 OFFICIAL_TEXT_LIMIT = 2400
@@ -99,10 +118,53 @@ GEMINI_RETRY_WAIT_SECONDS = 4
 GEMINI_429_WAIT_SECONDS = 15
 GEMINI_MIN_INTERVAL_SECONDS = 6.5
 _LAST_GEMINI_CALL_AT = 0.0
+_GEMINI_CALL_COUNT = 0
+_GEMINI_LIMIT_LOGGED = False
 _EXHAUSTED_GEMINI_MODELS = set()
 _GROUNDING_QUOTA_EXHAUSTED = False
 _DISCOVERED_GEMINI_MODELS = None
 GEMINI_JSON_CACHE = {}
+
+
+def get_gemini_call_count():
+    return _GEMINI_CALL_COUNT
+
+
+def get_gemini_max_calls_per_run():
+    return GEMINI_MAX_CALLS_PER_RUN
+
+
+def remaining_gemini_calls():
+    return max(0, GEMINI_MAX_CALLS_PER_RUN - _GEMINI_CALL_COUNT)
+
+
+def is_gemini_call_limit_reached():
+    return _GEMINI_CALL_COUNT >= GEMINI_MAX_CALLS_PER_RUN
+
+
+def reset_gemini_runtime_state():
+    """Gemini の実行時状態（呼び出し回数・キャッシュ・モデル除外状態）を初期化する。"""
+    global _LAST_GEMINI_CALL_AT, _GEMINI_CALL_COUNT, _GEMINI_LIMIT_LOGGED
+    global _GROUNDING_QUOTA_EXHAUSTED, _DISCOVERED_GEMINI_MODELS
+    _LAST_GEMINI_CALL_AT = 0.0
+    _GEMINI_CALL_COUNT = 0
+    _GEMINI_LIMIT_LOGGED = False
+    _EXHAUSTED_GEMINI_MODELS.clear()
+    _GROUNDING_QUOTA_EXHAUSTED = False
+    _DISCOVERED_GEMINI_MODELS = None
+    GEMINI_JSON_CACHE.clear()
+
+
+def _log_gemini_call_limit_once():
+    global _GEMINI_LIMIT_LOGGED
+    msg = (
+        f"Gemini API 呼び出し上限に達しました "
+        f"({_GEMINI_CALL_COUNT}/{GEMINI_MAX_CALLS_PER_RUN}回)"
+    )
+    if not _GEMINI_LIMIT_LOGGED:
+        _GEMINI_LIMIT_LOGGED = True
+        print(f"    🛑 {msg} → これ以上のGemini呼び出しを安全に停止します")
+    return msg
 DESC_MIN_LEN = 48
 DESC_MAX_LEN = 72
 DESC_BANNED_TERMS = (
@@ -854,7 +916,7 @@ def _trim_description(text, max_len=DESC_MAX_LEN):
     cut = clipped.rfind("。")
     if cut >= DESC_MIN_LEN - 1:
         return clipped[:cut + 1].strip()
-    return cleaned[:66].strip()
+    return cleaned
 
 
 _GEMINI_MODEL_EXCLUDE_TOKENS = (
@@ -936,8 +998,30 @@ def _discover_available_gemini_models():
     return list(found)
 
 
+_QUOTA_HARD_MARKERS = (
+    "perday",
+    "per_day",
+    "daily",
+    "rpd",
+    "limit: 0",
+    "limit:0",
+)
+_QUOTA_PLAN_MARKERS = (
+    "exceeded your current quota",
+    "check your plan and billing",
+    "quota exceeded",
+    "billing",
+)
+_QUOTA_PER_MINUTE_MARKERS = (
+    "perminute",
+    "per_minute",
+    "rpm",
+    "tpm",
+)
+
+
 def _inspect_gemini_429(resp):
-    """429応答から日次上限かどうかと、ログ用の短い理由を返す。"""
+    """429応答から待機リトライ不要のクォータ超過（日次・プラン上限）かどうかと、ログ用の短い理由を返す。"""
     quota_ids = []
     message = ""
     try:
@@ -955,12 +1039,13 @@ def _inspect_gemini_429(resp):
     except Exception:
         pass
     joined = " ".join(quota_ids + [message]).lower()
-    is_daily = any(
-        marker in joined
-        for marker in ("perday", "per_day", "daily", "rpd", "limit: 0")
-    )
+    joined_ids = " ".join(quota_ids).lower()
+    has_hard_quota = any(marker in joined for marker in _QUOTA_HARD_MARKERS)
+    has_per_minute = any(marker in joined_ids for marker in _QUOTA_PER_MINUTE_MARKERS)
+    has_plan_quota = any(marker in joined for marker in _QUOTA_PLAN_MARKERS)
+    is_quota_exhausted = has_hard_quota or (has_plan_quota and not has_per_minute)
     summary = ", ".join(quota_ids[:2]) if quota_ids else (message[:160] or "rate limit")
-    return is_daily, summary
+    return is_quota_exhausted, summary
 
 
 def _candidate_gemini_models(include_discovered=False):
@@ -984,11 +1069,18 @@ def _gemini_json(
     with_grounding_chunks=False,
     fallback_without_grounding=False,
 ):
-    global _LAST_GEMINI_CALL_AT, _GROUNDING_QUOTA_EXHAUSTED
+    global _LAST_GEMINI_CALL_AT, _GEMINI_CALL_COUNT, _GROUNDING_QUOTA_EXHAUSTED
     if not GEMINI_API_KEY:
         err = "GEMINI_API_KEY が未設定です"
         return (None, err, []) if with_grounding_chunks else (None, err)
     grounding_flag = bool(use_grounding)
+    cache_key = f"{'g' if grounding_flag else 'n'}:{hash(prompt)}"
+    if cache_key in GEMINI_JSON_CACHE:
+        cached = GEMINI_JSON_CACHE[cache_key]
+        return cached if with_grounding_chunks else (cached[0], cached[1])
+    if is_gemini_call_limit_reached():
+        err = _log_gemini_call_limit_once()
+        return (None, err, []) if with_grounding_chunks else (None, err)
     if grounding_flag and _GROUNDING_QUOTA_EXHAUSTED:
         if fallback_without_grounding:
             return _gemini_json(
@@ -1000,10 +1092,6 @@ def _gemini_json(
             )
         err = "Google検索連携が日次上限に達しています"
         return (None, err, []) if with_grounding_chunks else (None, err)
-    cache_key = f"{'g' if grounding_flag else 'n'}:{hash(prompt)}"
-    if cache_key in GEMINI_JSON_CACHE:
-        cached = GEMINI_JSON_CACHE[cache_key]
-        return cached if with_grounding_chunks else (cached[0], cached[1])
 
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -1016,7 +1104,8 @@ def _gemini_json(
         return (m, grounding_flag) in _EXHAUSTED_GEMINI_MODELS or m in _EXHAUSTED_GEMINI_MODELS
 
     last_err = "Geminiが応答しませんでした"
-    tried_models = set()
+    attempted_models = set()
+    counted_models = set()
     rate_limited_models = 0
     queue = [m for m in _candidate_gemini_models(include_discovered=False) if not _is_exhausted(m)]
     discovered_loaded = False
@@ -1024,41 +1113,49 @@ def _gemini_json(
         queue = [m for m in _candidate_gemini_models(include_discovered=True) if not _is_exhausted(m)]
         discovered_loaded = True
 
-    while queue and len(tried_models) < GEMINI_MAX_FALLBACK_MODELS:
+    while queue and len(counted_models) < GEMINI_MAX_FALLBACK_MODELS:
+        if is_gemini_call_limit_reached():
+            last_err = _log_gemini_call_limit_once()
+            break
         model_name = queue.pop(0)
-        if model_name in tried_models or _is_exhausted(model_name):
+        if model_name in attempted_models or _is_exhausted(model_name):
             continue
-        is_first_model = len(tried_models) == 0
-        tried_models.add(model_name)
+        is_first_model = len(counted_models) == 0
+        attempted_models.add(model_name)
         api_url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={GEMINI_API_KEY}"
         )
         need_fallback = False
+        skipped_not_found = False
         model_retries = retries if is_first_model else 0
         for attempt in range(model_retries + 1):
+            if is_gemini_call_limit_reached():
+                last_err = _log_gemini_call_limit_once()
+                break
             elapsed = time.monotonic() - _LAST_GEMINI_CALL_AT
             if _LAST_GEMINI_CALL_AT > 0 and elapsed < GEMINI_MIN_INTERVAL_SECONDS:
                 time.sleep(GEMINI_MIN_INTERVAL_SECONDS - elapsed)
             _LAST_GEMINI_CALL_AT = time.monotonic()
+            _GEMINI_CALL_COUNT += 1
             try:
                 resp = requests.post(api_url, json=payload, timeout=45)
             except Exception as e:
                 last_err = f"Gemini通信エラー: {e}"
-                if attempt < model_retries:
+                if attempt < model_retries and not is_gemini_call_limit_reached():
                     time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                     continue
                 break
             if resp.status_code == 429:
-                is_daily, summary = _inspect_gemini_429(resp)
+                is_quota_exhausted, summary = _inspect_gemini_429(resp)
                 last_err = f"Gemini API エラー 429 ({model_name}: {summary})"
-                if is_daily:
+                if is_quota_exhausted:
                     _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
                     rate_limited_models += 1
-                    print(f"    ⚠️ Gemini 429 日次上限 ({model_name}: {summary}) → 別モデルへ切替")
+                    print(f"    ⚠️ Gemini 429 クォータ上限 ({model_name}: {summary}) → 待機せず別モデルへ切替")
                     need_fallback = True
                     break
-                if attempt < model_retries:
+                if attempt < model_retries and not is_gemini_call_limit_reached():
                     wait_sec = _parse_retry_after_seconds(resp, GEMINI_429_WAIT_SECONDS * (attempt + 1))
                     print(f"    ⏳ Gemini 429 レート制限 ({model_name}: {summary}): {wait_sec:.0f}秒待機して再試行 ({attempt + 1}/{model_retries})")
                     time.sleep(wait_sec)
@@ -1068,21 +1165,30 @@ def _gemini_json(
                 print(f"    ⚠️ Gemini 429 解消せず ({model_name}) → 別モデルを確認")
                 need_fallback = True
                 break
-            if resp.status_code in (400, 404):
-                if resp.status_code == 404:
-                    _EXHAUSTED_GEMINI_MODELS.add(model_name)
-                else:
-                    _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
+            if resp.status_code == 404:
+                _EXHAUSTED_GEMINI_MODELS.add(model_name)
+                skipped_not_found = True
                 err_msg = ""
                 try:
                     err_msg = str(((resp.json() or {}).get("error") or {}).get("message") or "")[:120]
                 except Exception:
                     err_msg = ""
-                last_err = f"Gemini API エラー {resp.status_code} ({model_name}{': ' + err_msg if err_msg else ''})"
-                print(f"    ⚠️ Geminiモデル未利用/非対応 ({model_name}: {resp.status_code}) → 別モデルへ切替")
+                last_err = f"Gemini API エラー 404 ({model_name}{': ' + err_msg if err_msg else ''})"
+                print(f"    ⚠️ Geminiモデル未存在 ({model_name}: 404・フォールバック上限消費なし) → 以降スキップして別モデルへ切替")
                 need_fallback = True
                 break
-            if resp.status_code in (500, 503) and attempt < model_retries:
+            if resp.status_code == 400:
+                _EXHAUSTED_GEMINI_MODELS.add((model_name, grounding_flag))
+                err_msg = ""
+                try:
+                    err_msg = str(((resp.json() or {}).get("error") or {}).get("message") or "")[:120]
+                except Exception:
+                    err_msg = ""
+                last_err = f"Gemini API エラー 400 ({model_name}{': ' + err_msg if err_msg else ''})"
+                print(f"    ⚠️ Geminiモデル非対応 ({model_name}: 400) → 別モデルへ切替")
+                need_fallback = True
+                break
+            if resp.status_code in (500, 503) and attempt < model_retries and not is_gemini_call_limit_reached():
                 last_err = f"Gemini API エラー {resp.status_code} ({model_name})"
                 time.sleep(GEMINI_RETRY_WAIT_SECONDS * (attempt + 1))
                 continue
@@ -1105,23 +1211,30 @@ def _gemini_json(
             GEMINI_JSON_CACHE[cache_key] = result
             return result if with_grounding_chunks else (parsed, "")
 
+        if not skipped_not_found:
+            counted_models.add(model_name)
+
+        if is_gemini_call_limit_reached():
+            last_err = _log_gemini_call_limit_once()
+            break
+
         if need_fallback and not discovered_loaded:
             discovered_loaded = True
             discovered = _discover_available_gemini_models()
             if discovered:
                 prioritized = [
                     m for m in discovered
-                    if m not in tried_models and not _is_exhausted(m)
+                    if m not in attempted_models and not _is_exhausted(m)
                 ]
                 for m in queue:
-                    if m not in prioritized and m not in tried_models and not _is_exhausted(m):
+                    if m not in prioritized and m not in attempted_models and not _is_exhausted(m):
                         prioritized.append(m)
                 queue = prioritized
 
     if grounding_flag and rate_limited_models >= 2:
         _GROUNDING_QUOTA_EXHAUSTED = True
 
-    if grounding_flag and fallback_without_grounding:
+    if grounding_flag and fallback_without_grounding and not is_gemini_call_limit_reached():
         print("    ↪️ Google検索連携が上限のため、通常モード（検索なし）で再試行します")
         return _gemini_json(
             prompt,
@@ -1228,7 +1341,8 @@ Google検索連携を使ってメーカー公式情報を確認し、薬機法�
 【許可タグ】{" ".join(sorted(allowed_tags))}
 
 ルール:
-- safe_desc_ja は60文字前後（55〜65文字を目安、48〜72文字以内）の日本語1〜2文にする
+- safe_desc_ja は必ず55〜65文字（最低48文字以上・最大72文字以内）の日本語1〜2文にする
+- 48文字未満の短い文はシステムで自動却下されるため、対象動物・年齢区分・主原料や栄養設計の特徴を具体的に盛り込み、60文字前後になるように書くこと（例: 「7歳以上の高齢犬向けに設計された小粒ドライフード。関節や消化の健康維持に配慮した栄養バランスが特徴です。」＝53文字）
 - 効果効能の断定・誇張・比較優良・治療表現を書かない
 - 禁止語（絶対に使わない）: {banned_list}
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
@@ -1252,7 +1366,7 @@ JSONのみ:
         use_grounding=True,
         with_grounding_chunks=True,
     )
-    if not parsed:
+    if not parsed and not is_gemini_call_limit_reached():
         print("    ↪️ Google検索連携が上限のため、楽天情報ベース（検索なし）で説明文・タグを生成します")
         parsed, error, grounding_chunks = _gemini_json(
             prompt,
@@ -1332,7 +1446,8 @@ Google検索連携を使って以下の{len(items)}商品のメーカー公式�
 
 ルール:
 - 対象商品すべてを漏れなく items 配列に含め、各要素に必ず元の jan をそのまま入れる
-- safe_desc_ja は60文字前後（55〜65文字を目安、48〜72文字以内）の日本語1〜2文にする
+- safe_desc_ja は必ず55〜65文字（最低48文字以上・最大72文字以内）の日本語1〜2文にする
+- 48文字未満の短い文はシステムで自動却下されるため、対象動物・年齢区分・主原料や栄養設計の特徴を具体的に盛り込み、60文字前後になるように書くこと（例: 「7歳以上の高齢犬向けに設計された小粒ドライフード。関節や消化の健康維持に配慮した栄養バランスが特徴です。」＝53文字）
 - 効果効能の断定・誇張・比較優良・治療表現を書かない
 - 禁止語（絶対に使わない）: {banned_list}
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
@@ -1361,7 +1476,7 @@ JSONのみ:
         use_grounding=True,
         with_grounding_chunks=True,
     )
-    if not parsed:
+    if not parsed and not is_gemini_call_limit_reached():
         # Google検索連携が上限の場合は、楽天の商品名・メーカー・説明文ベースで通常生成へフォールバック
         print("    ↪️ Google検索連携が上限のため、楽天情報ベース（検索なし）で説明文・タグを生成します")
         parsed, error, grounding_chunks = _gemini_json(
@@ -1683,7 +1798,86 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
     }
 
 
-def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row):
+def _needs_desc_length_retry(copy_data):
+    """説明文が禁止語を含まず、48〜72字の範囲外で弾かれる場合のみ True を返す。"""
+    if not isinstance(copy_data, dict):
+        return False
+    desc = _trim_description(copy_data.get("safe_desc_ja") or "")
+    if not desc:
+        return False
+    lowered = desc.lower()
+    if any(term in lowered for term in DESC_BANNED_TERMS):
+        return False
+    return not (DESC_MIN_LEN <= len(desc) <= DESC_MAX_LEN)
+
+
+def _retry_descriptions_length_batch(retry_targets):
+    """初回生成で48字未満・72字超となった商品だけを対象に、1回だけまとめて文字数調整を行う。"""
+    if not retry_targets or not GEMINI_API_KEY:
+        return {}, ""
+    if is_gemini_call_limit_reached():
+        err = _log_gemini_call_limit_once()
+        print("    🛑 Gemini API 呼び出し上限のため説明文の文字数調整リトライをスキップします")
+        return {}, err
+
+    banned_list = "、".join(DESC_BANNED_TERMS)
+    lines = []
+    for idx, target in enumerate(retry_targets, start=1):
+        current_desc = _trim_description(target.get("current_desc") or "")
+        issue = "短すぎる" if len(current_desc) < DESC_MIN_LEN else "長すぎる"
+        lines.append(
+            f"{idx}. JAN={target['jan']} / 商品名={target['shop_name']} / "
+            f"メーカー={target.get('maker_name') or '不明'} / "
+            f"現在の説明文({len(current_desc)}字・{issue})={current_desc} / "
+            f"楽天説明文={(target.get('raw_description') or '')[:200] or 'なし'}"
+        )
+
+    prompt = f"""あなたはペットフード比較サイトの編集担当です。
+以下の{len(retry_targets)}商品の説明文は文字数が許容範囲（{DESC_MIN_LEN}〜{DESC_MAX_LEN}文字）から外れました。
+各商品の safe_desc_ja だけを、必ず55〜65文字（最低{DESC_MIN_LEN}文字以上・最大{DESC_MAX_LEN}文字以内）の日本語1〜2文に書き直してください。
+
+【対象商品】
+{chr(10).join(lines)}
+
+ルール:
+- 対象商品すべてを漏れなく items 配列に含め、各要素に必ず元の jan をそのまま入れる
+- safe_desc_ja は必ず55〜65文字（最低{DESC_MIN_LEN}文字以上・最大{DESC_MAX_LEN}文字以内）にする。{DESC_MIN_LEN}文字未満や{DESC_MAX_LEN}文字超は不可
+- 短すぎる場合は、商品名・現在の説明文・楽天説明文で確認できる範囲の対象動物・年齢区分・形状や主原料・栄養設計の特徴を自然に補って60文字前後にする
+- 長すぎる場合は、要点を保ったまま自然な日本語で60文字前後に整える
+- 確認できない情報を追加しない。効果効能の断定・誇張・比較優良・治療表現を書かない
+- 禁止語（絶対に使わない）: {banned_list}
+- 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
+
+JSONのみ:
+{{
+  "items":[
+    {{
+      "jan":"",
+      "safe_desc_ja":""
+    }}
+  ]
+}}"""
+    print(f"\n🔁 説明文の文字数不足/超過 {len(retry_targets)}商品を1回だけまとめて調整中...")
+    parsed, error = _gemini_json(
+        prompt,
+        use_grounding=False,
+        retries=1,
+    )
+    if not parsed:
+        print(f"    ⚠️ 文字数調整リトライ失敗: {error or '応答なし'}")
+        return {}, error or "文字数調整リトライに失敗しました"
+    adjusted = {}
+    for row in parsed.get("items") or []:
+        if not isinstance(row, dict):
+            continue
+        jan = normalize_jan(str(row.get("jan") or ""))
+        desc = _trim_description(str(row.get("safe_desc_ja") or ""))
+        if jan and desc:
+            adjusted[jan] = desc
+    return adjusted, ""
+
+
+def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_tags, existing_row, allow_length_retry=True):
     """
     楽天の商品名から公式情報を検索し、正式な商品名と説明文とタグを決める。
     Gemini が失敗したときは、既存の説明文を残す。
@@ -1702,6 +1896,20 @@ def resolve_product_copy(shop_name, maker_name, raw_description, jan, allowed_ta
             allowed_tags,
             existing_a8=existing_a8,
         )
+        if allow_length_retry and _needs_desc_length_retry(copy_data):
+            norm_jan = normalize_jan(jan)
+            adjusted_map, _retry_err = _retry_descriptions_length_batch([
+                {
+                    "jan": norm_jan,
+                    "shop_name": shop_name,
+                    "maker_name": maker_name or "",
+                    "raw_description": raw_description or "",
+                    "current_desc": copy_data.get("safe_desc_ja") or "",
+                }
+            ])
+            if adjusted_map.get(norm_jan):
+                copy_data = dict(copy_data)
+                copy_data["safe_desc_ja"] = adjusted_map[norm_jan]
     return _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_tags)
 
 
@@ -1710,20 +1918,37 @@ def resolve_product_copies_batch(fetched_items, allowed_tags, batch_size=GEMINI_
     copies = {}
     if not fetched_items:
         return copies
+    if not GEMINI_API_KEY:
+        for entry in fetched_items:
+            copies[entry["jan"]] = resolve_product_copy(
+                entry["shop_name"],
+                entry.get("maker_name") or "",
+                entry.get("raw_desc") or "",
+                entry["jan"],
+                allowed_tags,
+                entry.get("existing"),
+                allow_length_retry=False,
+            )
+        return copies
+
     step = max(1, int(batch_size or 1))
+    pending = []
     for start in range(0, len(fetched_items), step):
         chunk = fetched_items[start:start + step]
-        if len(chunk) == 1 or not GEMINI_API_KEY:
-            for entry in chunk:
-                copies[entry["jan"]] = resolve_product_copy(
-                    entry["shop_name"],
-                    entry.get("maker_name") or "",
-                    entry.get("raw_desc") or "",
-                    entry["jan"],
-                    allowed_tags,
-                    entry.get("existing"),
-                )
+        if len(chunk) == 1:
+            entry = chunk[0]
+            print("  🤖 Gemini+Google検索連携で公式情報を検索中...")
+            copy_data, reason = _generate_copy_with_grounding(
+                entry["shop_name"],
+                entry.get("maker_name") or "",
+                entry["jan"],
+                entry.get("raw_desc") or "",
+                allowed_tags,
+                existing_a8=(entry.get("existing") or {}).get("a8") or "",
+            )
+            pending.append((entry, copy_data, reason))
             continue
+
         print(f"\n🤖 Gemini+Google検索連携で {len(chunk)}商品をまとめて生成中...")
         batch_payload = [
             {
@@ -1738,16 +1963,39 @@ def resolve_product_copies_batch(fetched_items, allowed_tags, batch_size=GEMINI_
         batch_map, reason = _generate_copy_batch_with_grounding(batch_payload, allowed_tags)
         for entry in chunk:
             jan = normalize_jan(entry["jan"])
-            print(f"  📦 {jan} / {entry['shop_name'][:35]}")
             copy_data = batch_map.get(jan)
             item_reason = reason or ("まとめ生成の応答に対象JANが含まれませんでした" if not copy_data else "")
-            copies[entry["jan"]] = _finalize_copy_result(
-                copy_data,
-                item_reason,
-                entry["shop_name"],
-                entry.get("existing"),
-                allowed_tags,
-            )
+            pending.append((entry, copy_data, item_reason))
+
+    # 初回生成で48〜72字から外れた商品だけを対象に、1回だけまとめて文字数調整リトライを行う
+    retry_targets = []
+    for entry, copy_data, _item_reason in pending:
+        if _needs_desc_length_retry(copy_data):
+            retry_targets.append({
+                "jan": normalize_jan(entry["jan"]),
+                "shop_name": entry["shop_name"],
+                "maker_name": entry.get("maker_name") or "",
+                "raw_description": entry.get("raw_desc") or "",
+                "current_desc": copy_data.get("safe_desc_ja") or "",
+            })
+
+    adjusted_map = {}
+    if retry_targets:
+        adjusted_map, _retry_err = _retry_descriptions_length_batch(retry_targets)
+
+    for entry, copy_data, item_reason in pending:
+        jan = normalize_jan(entry["jan"])
+        print(f"  📦 {jan} / {entry['shop_name'][:35]}")
+        if copy_data and adjusted_map.get(jan):
+            copy_data = dict(copy_data)
+            copy_data["safe_desc_ja"] = adjusted_map[jan]
+        copies[entry["jan"]] = _finalize_copy_result(
+            copy_data,
+            item_reason,
+            entry["shop_name"],
+            entry.get("existing"),
+            allowed_tags,
+        )
     return copies
 
 
@@ -1917,6 +2165,7 @@ def main(jan_list_path, img_only=False):
     print(f"🔑 楽天API: 設定済み")
     if GEMINI_API_KEY:
         print(f"🔑 Gemini API: 設定済み（説明文だけ自動生成。タグはプログラムが判定）")
+        print(f"🛡️ Gemini API 呼び出し上限: 最大 {GEMINI_MAX_CALLS_PER_RUN}回/実行")
     else:
         print(f"⚠️ Gemini API: 未設定（説明文は自動生成されません。商品名のみで行きます）")
     print("🔎 公式情報探索: Gemini Google検索連携を使用")
@@ -2155,6 +2404,8 @@ def main(jan_list_path, img_only=False):
     # ── products.csv に追記・更新 ──
     print(f"\n{'='*60}")
     print(f"完了: {success_count}/{len(all_jans)}件取得成功（新規 {len(collected)}件 / 更新 {len(updated)}件）")
+    if GEMINI_API_KEY:
+        print(f"📊 Gemini API 呼び出し回数: {get_gemini_call_count()}/{GEMINI_MAX_CALLS_PER_RUN}回")
 
     if collected or updated:
         # 新規行を既存行リストに追加

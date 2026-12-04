@@ -50,6 +50,9 @@ from auto_collect_all import (
     apply_sibling_images,
     fetch_product_search_v2,
     find_smallest_jan_with_gemini_grounding,
+    get_gemini_call_count,
+    get_gemini_max_calls_per_run,
+    is_gemini_call_limit_reached,
     load_allowed_tags,
     merge_into_existing,
     product_image_url,
@@ -631,31 +634,38 @@ def collect_one(brand, name, allowed_tags, existing_rows, existing_index, fieldn
     chosen, reason, candidates = choose_smallest(products, brand, name)
     if not chosen:
         if GEMINI_API_KEY:
-            print(f"  ℹ️ 楽天検索だけでは確定できないため、Gemini GroundingでJANを探索します")
-            fallback = find_smallest_jan_with_gemini_grounding(
-                brand,
-                name,
-                exclude_jans=set(existing_index.keys()),
-                exclude_names={normalize_text(row.get("name", "")) for row in existing_rows},
-            )
-            jan = fallback.get("jan") or ""
-            if jan:
-                gemini_data = fetch_product_search_v2(jan) or {}
-                if gemini_data.get("name"):
-                    chosen = {
-                        "productCode": jan,
-                        "productName": gemini_data.get("name"),
-                        "makerName": gemini_data.get("makerName"),
-                        "brandName": gemini_data.get("brandName"),
-                        "productDescription": gemini_data.get("description"),
-                        "catalogPrice": gemini_data.get("catalogPrice"),
-                        "mediumImageUrl": gemini_data.get("image"),
-                    }
-                    print(f"  ✅ Gemini候補JANを採用: {jan}")
-                else:
-                    reason = "GeminiでJANは特定できましたが、楽天で商品情報を取得できませんでした"
+            if is_gemini_call_limit_reached():
+                reason = (
+                    f"Gemini API 呼び出し上限に達しているためJAN補完をスキップしました "
+                    f"({get_gemini_call_count()}/{get_gemini_max_calls_per_run()}回)"
+                )
+                print(f"  🛑 {reason}")
             else:
-                reason = fallback.get("reason") or reason
+                print(f"  ℹ️ 楽天検索だけでは確定できないため、Gemini GroundingでJANを探索します")
+                fallback = find_smallest_jan_with_gemini_grounding(
+                    brand,
+                    name,
+                    exclude_jans=set(existing_index.keys()),
+                    exclude_names={normalize_text(row.get("name", "")) for row in existing_rows},
+                )
+                jan = fallback.get("jan") or ""
+                if jan:
+                    gemini_data = fetch_product_search_v2(jan) or {}
+                    if gemini_data.get("name"):
+                        chosen = {
+                            "productCode": jan,
+                            "productName": gemini_data.get("name"),
+                            "makerName": gemini_data.get("makerName"),
+                            "brandName": gemini_data.get("brandName"),
+                            "productDescription": gemini_data.get("description"),
+                            "catalogPrice": gemini_data.get("catalogPrice"),
+                            "mediumImageUrl": gemini_data.get("image"),
+                        }
+                        print(f"  ✅ Gemini候補JANを採用: {jan}")
+                    else:
+                        reason = "GeminiでJANは特定できましたが、楽天で商品情報を取得できませんでした"
+                else:
+                    reason = fallback.get("reason") or reason
         if not chosen:
             print(f"  ⚠️ {reason}")
             return None, {"title": f"{brand} / {name}", "notes": [reason], "candidates": candidates}
@@ -713,6 +723,7 @@ def main(name_list_path):
     print("🔑 楽天API: 設定済み（1商品につき Product Search 1回）")
     if GEMINI_API_KEY:
         print("🔑 Gemini API: 設定済み（説明文だけ自動生成。タグはプログラムが判定）")
+        print(f"🛡️ Gemini API 呼び出し上限: 最大 {get_gemini_max_calls_per_run()}回/実行")
     else:
         print("⚠️ Gemini API: 未設定（説明文は自動生成されません）")
     print("🔎 公式情報探索: Gemini Google検索連携を使用")
@@ -829,6 +840,8 @@ def main(name_list_path):
 
     print(f"\n{'=' * 60}")
     print(f"完了: 新規 {collected}件 / 更新 {updated}件 / 見送り {skipped}件")
+    if GEMINI_API_KEY:
+        print(f"📊 Gemini API 呼び出し回数: {get_gemini_call_count()}/{get_gemini_max_calls_per_run()}回")
     write_review(reviews)
     if page_rows:
         serve_review(page_rows)
