@@ -44,10 +44,10 @@ from auto_collect_all import (
     RAKUTEN_ACCESS_KEY,
     RAKUTEN_APP_ID,
     GEMINI_API_KEY,
-    WEIGHT_RE,
     _get_with_retry,
     apply_product_copy,
     apply_sibling_images,
+    extract_weight,
     fetch_product_search_v2,
     find_smallest_jan_with_gemini_grounding,
     get_gemini_call_count,
@@ -75,10 +75,9 @@ SPECIES_LABEL_RE = re.compile(r"犬・ドッグ|猫・キャット")
 
 def weight_grams(name):
     """商品名の最初の容量をグラムにする。読めなければ None。"""
-    match = WEIGHT_RE.search(name or "")
-    if not match:
+    text = extract_weight(name)
+    if not text:
         return None
-    text = re.sub(r"\s+", "", match.group(0)).lower()
     number = re.match(r"[\d.]+", text)
     if not number:
         return None

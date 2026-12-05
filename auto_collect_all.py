@@ -32,7 +32,7 @@ import unicodedata
 import random
 import requests
 from difflib import SequenceMatcher
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from desc_helper import fetch_url_facts
 from pet_utils import (
@@ -67,7 +67,13 @@ FIELD_NAMES = ['name', 'brand', 'tags', 'desc', 'size', 'jan', 'img', 'amz', 'ra
 # a8 は merge_into_existing で、未設定のときだけ公式URLを入れる
 AUTO_UPDATE_FIELDS = ['name', 'brand', 'tags', 'desc', 'img', 'rak', 'rak_p']
 
-WEIGHT_RE = re.compile(r'\d+(?:\.\d+)?\s*(?:kg|g)', re.I)
+_WEIGHT_DECIMAL_TRANS = str.maketrans("．｡。․﹒", ".....")
+WEIGHT_RE = re.compile(
+    r'[0-9０-９]+(?:(?:[,，][0-9０-９]{3})*(?:[.．｡。․﹒][0-9０-９]+)?)'
+    r'\s*(?:[kｋ][gｇ]|㎏|[gｇ])'
+    r'(?!(?![xXｘＸ]\s*[0-9０-９])[a-zA-Zａ-ｚＡ-Ｚ])',
+    re.I,
+)
 SHOP_JUNK_RE = re.compile(r'【[^】]*】|\[[^\]]*\]')
 SIBLING_GENERIC_TOKENS = {
     normalize_text(t) for t in (
@@ -89,14 +95,23 @@ RAKUTEN_APP_ID = get_env_value("RAKUTEN_APP_ID")
 RAKUTEN_ACCESS_KEY = get_env_value("RAKUTEN_ACCESS_KEY")
 GEMINI_API_KEY = get_env_value("GEMINI_API_KEY")
 YAHOO_CLIENT_ID = get_env_value("YAHOO_CLIENT_ID")
-GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 GEMINI_FALLBACK_MODELS = (
-    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 )
 GEMINI_MAX_FALLBACK_MODELS = 3
 DEFAULT_GEMINI_MAX_CALLS_PER_RUN = 10
+
+
+def _parse_str_env(name, default):
+    raw = get_env_value(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    return str(raw).strip()
 
 
 def _parse_int_env(name, default, min_value=0):
@@ -110,6 +125,7 @@ def _parse_int_env(name, default, min_value=0):
     return max(min_value, value)
 
 
+GEMINI_MODEL = _parse_str_env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
 GEMINI_MAX_CALLS_PER_RUN = _parse_int_env(
     "GEMINI_MAX_CALLS_PER_RUN",
     DEFAULT_GEMINI_MAX_CALLS_PER_RUN,
@@ -204,6 +220,57 @@ MALL_HOST_SUFFIXES = (
     "googleapis.com",
     "vertexaisearch.cloud.google.com",
     "wikipedia.org",
+)
+# 公式商品ページ（a8）として採用しない画像・静的アセットの拡張子
+STATIC_ASSET_EXTENSIONS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".jpe",
+    ".jfif",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".svgz",
+    ".ico",
+    ".bmp",
+    ".avif",
+    ".apng",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+    ".css",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".map",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".avi",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".json",
+    ".xml",
+    ".zip",
+)
+_NON_PAGE_CONTENT_TYPE_PREFIXES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/octet-stream",
 )
 
 # ─────────────────────────────────────────────
@@ -686,6 +753,37 @@ def is_mall_url(url):
     return any(host == suffix or host.endswith("." + suffix) for suffix in MALL_HOST_SUFFIXES)
 
 
+def is_static_asset_url(url):
+    """画像やCSS/JS/フォント等の静的アセットURLなら True（大文字小文字・クエリ・フラグメント含む）。"""
+    clean = _http_url(url)
+    if not clean:
+        return False
+    parsed = urlparse(clean)
+    path = unquote(parsed.path or "").strip().lower().rstrip("/")
+    if not path:
+        return False
+    return path.endswith(STATIC_ASSET_EXTENSIONS)
+
+
+def _is_non_page_content_type(content_type):
+    ctype = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not ctype:
+        return False
+    return ctype.startswith(_NON_PAGE_CONTENT_TYPE_PREFIXES)
+
+
+def is_valid_official_url(url):
+    """公式商品ページ（a8）として採用可能なURLなら True。モールURLおよび画像・静的アセットURLは除外。"""
+    clean = _http_url(url)
+    if not clean:
+        return False
+    if is_mall_url(clean):
+        return False
+    if is_static_asset_url(clean):
+        return False
+    return True
+
+
 def official_search_query(product_name):
     """容量と宣伝括弧を外した商品名に「公式」を足す。JANは検索に使わない。"""
     name = SHOP_JUNK_RE.sub(" ", product_name or "")
@@ -882,7 +980,10 @@ def _resolve_grounding_url(url):
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             final_url = _http_url(resp.url)
+            content_type = (resp.headers or {}).get("Content-Type") or ""
             resp.close()
+            if _is_non_page_content_type(content_type):
+                return ""
             return final_url
         except Exception:
             return ""
@@ -896,7 +997,7 @@ def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
         if not url or url in seen:
             continue
         seen.add(url)
-        if not is_mall_url(url):
+        if is_valid_official_url(url):
             return url
 
     resolved_attempts = 0
@@ -906,7 +1007,7 @@ def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
         seen.add(uri)
         if _looks_like_mall_title(title):
             continue
-        if not is_mall_url(uri):
+        if is_valid_official_url(uri):
             return uri
         host = _host_of(uri)
         if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
@@ -914,7 +1015,7 @@ def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
                 continue
             resolved_attempts += 1
             final_url = _resolve_grounding_url(uri)
-            if final_url and not is_mall_url(final_url):
+            if final_url and is_valid_official_url(final_url):
                 return final_url
     return ""
 
@@ -947,24 +1048,28 @@ _GEMINI_MODEL_EXCLUDE_TOKENS = (
 
 def _gemini_model_sort_key(name):
     low = (name or "").lower()
-    if low == "gemini-2.5-flash":
+    if low == "gemini-3.1-flash-lite":
         tier = 0
-    elif low.startswith("gemini-2.5-flash-lite"):
+    elif low.startswith("gemini-3.1-flash-lite"):
         tier = 1
     elif "flash-lite" in low and ("3." in low or "3-" in low):
         tier = 2
     elif "flash" in low and ("3." in low or "3-" in low):
         tier = 3
-    elif low.startswith("gemini-2.5-flash"):
+    elif low.startswith("gemini-2.5-flash-lite"):
         tier = 4
-    elif low.startswith("gemini-2.0-flash-lite"):
+    elif low == "gemini-2.5-flash":
         tier = 5
-    elif low.startswith("gemini-2.0-flash"):
+    elif low.startswith("gemini-2.5-flash"):
         tier = 6
-    elif "flash-lite" in low:
+    elif low.startswith("gemini-2.0-flash-lite"):
         tier = 7
-    else:
+    elif low.startswith("gemini-2.0-flash"):
         tier = 8
+    elif "flash-lite" in low:
+        tier = 9
+    else:
+        tier = 10
     is_exp = 1 if ("exp" in low or "preview" in low) else 0
     return (tier, is_exp, low)
 
@@ -1118,9 +1223,12 @@ def _gemini_json(
     attempted_models = set()
     counted_models = set()
     rate_limited_models = 0
-    queue = [m for m in _candidate_gemini_models(include_discovered=False) if not _is_exhausted(m)]
-    discovered_loaded = False
-    if not queue:
+    discovered_loaded = _DISCOVERED_GEMINI_MODELS is not None
+    queue = [
+        m for m in _candidate_gemini_models(include_discovered=discovered_loaded)
+        if not _is_exhausted(m)
+    ]
+    if not queue and not discovered_loaded:
         queue = [m for m in _candidate_gemini_models(include_discovered=True) if not _is_exhausted(m)]
         discovered_loaded = True
 
@@ -1381,7 +1489,7 @@ Google検索連携を使ってメーカー公式情報を確認し、薬機法�
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
 - 公式情報にない内容を追加しない
 - tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
-- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLは除外。見つからなければ空文字）
+- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLや画像・静的ファイルURLは除外。見つからなければ空文字）
 
 JSONのみ:
 {{
@@ -1486,7 +1594,7 @@ Google検索連携を使って以下の{len(items)}商品のメーカー公式�
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
 - 公式情報にない内容を追加しない
 - tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
-- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLは除外。見つからなければ空文字）
+- official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLや画像・静的ファイルURLは除外。見つからなければ空文字）
 
 JSONのみ:
 {{
@@ -1626,21 +1734,29 @@ def official_display_name(excerpt, shop_name):
     return re.sub(r"\s+", " ", name).strip()
 
 
+def _normalize_weight_token(raw):
+    text = unicodedata.normalize("NFKC", str(raw or ""))
+    text = text.translate(_WEIGHT_DECIMAL_TRANS)
+    return re.sub(r"\s+", "", text).replace(",", "").lower()
+
+
 def extract_weight(name):
     match = WEIGHT_RE.search(name or "")
     if not match:
         return ""
-    return re.sub(r"\s+", "", match.group(0))
+    return _normalize_weight_token(match.group(0))
 
 
 def choose_official_page(pages, product_name):
-    """候補のうち、メーカーの商品ページらしいものを1つ選ぶ。通販店は外す。"""
+    """候補のうち、メーカーの商品ページらしいものを1つ選ぶ。通販店や静的アセットは外す。"""
     tokens = _product_tokens(product_name)
     best = None
     best_score = 0
     for page in pages:
         title = page.get("title") or ""
         url = page.get("url") or ""
+        if url and not is_valid_official_url(url):
+            continue
         excerpt = page.get("text") or ""
         blob = (title + " " + excerpt[:500]).replace("＆", "&")
         if tokens and not any(token in blob for token in tokens):
@@ -1764,12 +1880,12 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
         if copy_data.get("official_name"):
             display_name = copy_data["official_name"]
         candidate_official = _http_url(copy_data.get("official_url") or "")
-        if candidate_official and not is_mall_url(candidate_official):
+        if candidate_official and is_valid_official_url(candidate_official):
             official_url = candidate_official
         if not official_url:
             source_urls = copy_data.get("source_urls") or []
             for url in source_urls:
-                if not is_mall_url(url):
+                if is_valid_official_url(url):
                     official_url = url
                     break
         if not official_url and _http_url(existing_a8):
@@ -2112,7 +2228,7 @@ def merge_into_existing(existing_row, new_data, fieldnames):
             existing_row[field] = new_val
     new_a8 = _http_url(new_data.get("a8"))
     old_a8 = (existing_row.get("a8") or "").strip()
-    if new_a8 and (not old_a8 or old_a8 == "#"):
+    if new_a8 and is_valid_official_url(new_a8) and (not old_a8 or old_a8 == "#"):
         existing_row["a8"] = new_a8
     # jan は変わらないはずだが念のため保持
     existing_row['jan'] = new_data.get('jan', existing_row.get('jan'))

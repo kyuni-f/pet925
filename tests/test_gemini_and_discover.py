@@ -29,6 +29,7 @@ except ModuleNotFoundError:
 import auto_collect_all
 import auto_discover
 import collect_from_names
+import desc_helper
 
 
 class FakeResponse:
@@ -62,20 +63,94 @@ class TestGeminiGuardsAndFallback(unittest.TestCase):
     def setUp(self):
         auto_collect_all.reset_gemini_runtime_state()
         self._orig_key = auto_collect_all.GEMINI_API_KEY
+        self._orig_model = auto_collect_all.GEMINI_MODEL
         self._orig_max_calls = auto_collect_all.GEMINI_MAX_CALLS_PER_RUN
         self._orig_min_interval = auto_collect_all.GEMINI_MIN_INTERVAL_SECONDS
         self._orig_max_fallback = auto_collect_all.GEMINI_MAX_FALLBACK_MODELS
         auto_collect_all.GEMINI_API_KEY = "test-api-key"
+        auto_collect_all.GEMINI_MODEL = auto_collect_all.DEFAULT_GEMINI_MODEL
         auto_collect_all.GEMINI_MAX_CALLS_PER_RUN = 10
         auto_collect_all.GEMINI_MIN_INTERVAL_SECONDS = 0.0
         auto_collect_all.GEMINI_MAX_FALLBACK_MODELS = 3
 
     def tearDown(self):
         auto_collect_all.GEMINI_API_KEY = self._orig_key
+        auto_collect_all.GEMINI_MODEL = self._orig_model
         auto_collect_all.GEMINI_MAX_CALLS_PER_RUN = self._orig_max_calls
         auto_collect_all.GEMINI_MIN_INTERVAL_SECONDS = self._orig_min_interval
         auto_collect_all.GEMINI_MAX_FALLBACK_MODELS = self._orig_max_fallback
         auto_collect_all.reset_gemini_runtime_state()
+
+    def test_default_gemini_model_prioritizes_3_1_flash_lite_first(self):
+        """デフォルトモデルが gemini-3.1-flash-lite 最優先で、初回1回で成功する。"""
+        self.assertEqual(auto_collect_all.DEFAULT_GEMINI_MODEL, "gemini-3.1-flash-lite")
+        self.assertEqual(desc_helper.DEFAULT_GEMINI_MODEL, "gemini-3.1-flash-lite")
+        self.assertEqual(auto_collect_all._candidate_gemini_models()[0], "gemini-3.1-flash-lite")
+
+        called_models = []
+
+        def fake_post(url, json=None, timeout=45):
+            model = url.split("/models/")[1].split(":generateContent")[0]
+            called_models.append(model)
+            return _gemini_ok_response({"ok": True})
+
+        with patch("auto_collect_all.requests.get") as mock_get, \
+             patch("auto_collect_all.requests.post", side_effect=fake_post):
+            parsed, err = auto_collect_all._gemini_json("default-model-prompt", use_grounding=True)
+
+        self.assertEqual(err, "")
+        self.assertEqual(parsed, {"ok": True})
+        self.assertEqual(called_models, ["gemini-3.1-flash-lite"])
+        mock_get.assert_not_called()
+
+    def test_gemini_model_sort_key_prioritizes_3_1_flash_lite(self):
+        """/v1beta/models のソート順で gemini-3.1-flash-lite が最優先になる。"""
+        models = [
+            "gemini-2.0-flash",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-flash-lite",
+        ]
+        sorted_models = sorted(models, key=auto_collect_all._gemini_model_sort_key)
+        self.assertEqual(
+            sorted_models,
+            [
+                "gemini-3.1-flash-lite",
+                "gemini-3.1-flash-lite-preview",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+            ],
+        )
+
+    def test_gemini_model_env_override_puts_override_first(self):
+        """GEMINI_MODEL の環境変数オーバーライドが最優先され、フォールバック候補も維持される。"""
+        with patch("auto_collect_all.get_env_value", return_value=None):
+            self.assertEqual(
+                auto_collect_all._parse_str_env("GEMINI_MODEL", auto_collect_all.DEFAULT_GEMINI_MODEL),
+                "gemini-3.1-flash-lite",
+            )
+        with patch("auto_collect_all.get_env_value", return_value="  "):
+            self.assertEqual(
+                auto_collect_all._parse_str_env("GEMINI_MODEL", auto_collect_all.DEFAULT_GEMINI_MODEL),
+                "gemini-3.1-flash-lite",
+            )
+        with patch("auto_collect_all.get_env_value", return_value="gemini-3.5-flash"):
+            self.assertEqual(
+                auto_collect_all._parse_str_env("GEMINI_MODEL", auto_collect_all.DEFAULT_GEMINI_MODEL),
+                "gemini-3.5-flash",
+            )
+
+        auto_collect_all.GEMINI_MODEL = "gemini-3.5-flash"
+        candidates = auto_collect_all._candidate_gemini_models()
+        self.assertEqual(candidates[0], "gemini-3.5-flash")
+        self.assertIn("gemini-3.1-flash-lite", candidates)
+        self.assertEqual(len(candidates), len(set(candidates)))
 
     def test_parse_int_env_reads_override_and_defaults_safely(self):
         """GEMINI_MAX_CALLS_PER_RUN の環境変数パースがデフォルト・正常値・不正値を正しく扱う。"""
@@ -135,19 +210,19 @@ class TestGeminiGuardsAndFallback(unittest.TestCase):
         def fake_post(url, json=None, timeout=45):
             model = url.split("/models/")[1].split(":generateContent")[0]
             called_models.append(model)
-            if model == "gemini-2.5-flash":
-                return FakeResponse(
-                    429,
-                    {"error": {"message": "You exceeded your current quota, please check your plan and billing details."}},
-                )
-            if model == "gemini-2.5-flash-lite":
-                return FakeResponse(404, {"error": {"message": "models/gemini-2.5-flash-lite is not found"}})
             if model == "gemini-3.1-flash-lite":
                 return FakeResponse(
                     429,
                     {"error": {"message": "You exceeded your current quota, please check your plan and billing details."}},
                 )
             if model == "gemini-3.5-flash-lite":
+                return FakeResponse(404, {"error": {"message": "models/gemini-3.5-flash-lite is not found"}})
+            if model == "gemini-2.5-flash-lite":
+                return FakeResponse(
+                    429,
+                    {"error": {"message": "You exceeded your current quota, please check your plan and billing details."}},
+                )
+            if model == "gemini-2.5-flash":
                 return _gemini_ok_response({"products": [{"brand": "ヒルズ", "name": "毛玉軽減"}]})
             return FakeResponse(500, {})
 
@@ -156,28 +231,28 @@ class TestGeminiGuardsAndFallback(unittest.TestCase):
              patch("auto_collect_all.time.sleep") as mock_sleep:
             parsed, err = auto_collect_all._gemini_json("discover-prompt-1", use_grounding=True)
 
-            # 1) 404の gemini-2.5-flash-lite は上限3枠を消費しないため、4番目の gemini-3.5-flash-lite まで到達して成功する
+            # 1) 404の gemini-3.5-flash-lite は上限3枠を消費しないため、4番目の gemini-2.5-flash まで到達して成功する
             self.assertEqual(err, "")
             self.assertIsNotNone(parsed)
             self.assertEqual(
                 called_models,
                 [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-flash-lite",
                     "gemini-3.1-flash-lite",
                     "gemini-3.5-flash-lite",
+                    "gemini-2.5-flash-lite",
+                    "gemini-2.5-flash",
                 ],
             )
             # 2) クォータ超過429なので無駄な15秒スリープリトライは一切発生しない
             mock_sleep.assert_not_called()
 
-            # 3) 2回目の通常モード呼び出しでも、404だった gemini-2.5-flash-lite は二度と呼ばれない
+            # 3) 2回目の通常モード呼び出しでも、404だった gemini-3.5-flash-lite は二度と呼ばれない
             called_models.clear()
-            auto_collect_all._EXHAUSTED_GEMINI_MODELS.add(("gemini-2.5-flash", False))
+            auto_collect_all._EXHAUSTED_GEMINI_MODELS.add(("gemini-3.1-flash-lite", False))
             parsed2, err2 = auto_collect_all._gemini_json("discover-prompt-2", use_grounding=False)
             self.assertEqual(err2, "")
             self.assertIsNotNone(parsed2)
-            self.assertNotIn("gemini-2.5-flash-lite", called_models)
+            self.assertNotIn("gemini-3.5-flash-lite", called_models)
 
     def test_quota_exceeded_429_switches_immediately_without_15s_sleep(self):
         """exceeded your current quota の429は待機せず即座に次モデル・通常モードへ切り替わる。"""
@@ -835,6 +910,244 @@ class TestRakutenJanValidation(unittest.TestCase):
             auto_collect_all.GEMINI_MAX_CALLS_PER_RUN = orig_max
             auto_collect_all.GEMINI_API_KEY = orig_key
             auto_collect_all.reset_gemini_runtime_state()
+
+
+class TestWeightExtraction(unittest.TestCase):
+    def test_extract_weight_handles_fullwidth_decimal_symbols_and_spaces(self):
+        """全角数字・全角ピリオド・半角句点・スペース・記号直後でも正確に 1.8kg 等を抽出する。"""
+        cases = [
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1.8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1．8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 １．８ｋｇ", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 １．８kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1｡8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1。8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1.8 kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 １．８　ＫＧ", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1.8㎏", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット(1.8kg)", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット【1.8kg】", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット[1．8kg]", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット/1.8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット・1.8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット-1.8kg", "1.8kg"),
+            ("ヒルズ サイエンス・ダイエット★1.8kg", "1.8kg"),
+            ("毛玉を軽減。1.8kg", "1.8kg"),
+            ("毛玉を軽減.1.8kg", "1.8kg"),
+            ("ヒルズ c/d1.8kg", "1.8kg"),
+            ("ヒルズ 1.8kgx2", "1.8kg"),
+            ("ヒルズ 1.8kg×2袋", "1.8kg"),
+            ("ロイヤルカナン 400gx3", "400g"),
+            ("ロイヤルカナン 800Ｇ", "800g"),
+            ("ヒルズ 1,800g", "1800g"),
+            ("ヒルズ １，８００ｇ", "1800g"),
+            ("ビタミンE 100mg 配合 1.8kg", "1.8kg"),
+            ("タウリン200ｍｇ 800g", "800g"),
+            ("1gold キャットフード 1.8kg", "1.8kg"),
+            ("ビタミン100mgのみ配合", ""),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(auto_collect_all.extract_weight(title), expected)
+
+    def test_weight_grams_and_weight_stripping_handle_fullwidth_variants(self):
+        """weight_grams・WEIGHT_RE除去・_finalize_copy_result のすべてで全角小数が正しく扱われる。"""
+        self.assertEqual(collect_from_names.weight_grams("ヒルズ １．８ｋｇ"), 1800.0)
+        self.assertEqual(collect_from_names.weight_grams("ヒルズ 1．8kg"), 1800.0)
+        self.assertEqual(collect_from_names.weight_grams("ヒルズ 1｡8kg"), 1800.0)
+        self.assertEqual(collect_from_names.weight_grams("ヒルズ 1,800g"), 1800.0)
+        self.assertEqual(collect_from_names.weight_grams("ヒルズ 400ｇ"), 400.0)
+        self.assertIsNone(collect_from_names.weight_grams("ビタミン100mg"))
+
+        self.assertEqual(
+            auto_collect_all.official_search_query("ヒルズ サイエンスダイエット １．８ｋｇ"),
+            "ヒルズ サイエンスダイエット 公式",
+        )
+        self.assertEqual(
+            auto_collect_all.official_search_query("ヒルズ サイエンスダイエット 1．8kg"),
+            "ヒルズ サイエンスダイエット 公式",
+        )
+
+        orig_key = auto_collect_all.GEMINI_API_KEY
+        try:
+            auto_collect_all.GEMINI_API_KEY = ""
+            res = auto_collect_all._finalize_copy_result(
+                None,
+                "",
+                "ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 1．8kg",
+                None,
+                {"cat", "adult"},
+            )
+            self.assertEqual(res["size"], "1.8kg")
+        finally:
+            auto_collect_all.GEMINI_API_KEY = orig_key
+
+
+class TestOfficialUrlAssetGuard(unittest.TestCase):
+    def test_is_static_asset_url_and_is_valid_official_url(self):
+        """画像や静的アセット（大文字小文字・クエリ・フラグメント含む）およびモールURLを除外する。"""
+        rejected = [
+            "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+            "https://www.npf.co.jp/assets/img/KV_OBI_SP.PNG?v=20260401#top",
+            "https://www.npf.co.jp/img/product.jpg",
+            "https://www.npf.co.jp/img/product.JPEG?w=800",
+            "https://www.npf.co.jp/img/anim.gif?t=1",
+            "https://www.npf.co.jp/img/photo.webp?fmt=auto",
+            "https://www.npf.co.jp/img/logo.svg#icon",
+            "https://www.npf.co.jp/favicon.ico",
+            "https://www.npf.co.jp/img/old.bmp",
+            "https://www.npf.co.jp/img/new.avif?quality=80",
+            "https://www.npf.co.jp/assets/style.css?v=3",
+            "https://www.npf.co.jp/assets/app.JS?v=3",
+            "https://www.npf.co.jp/assets/img/kv_obi_sp%2Epng",
+            "https://www.npf.co.jp/assets/img/kv_obi_sp.png/",
+            "https://item.rakuten.co.jp/shop/123/",
+            "https://www.amazon.co.jp/dp/B000000000",
+            "",
+            "#",
+        ]
+        for url in rejected:
+            with self.subTest(rejected_url=url):
+                self.assertFalse(auto_collect_all.is_valid_official_url(url))
+
+        accepted = [
+            "https://www.npf.co.jp/products/cat/food-123.html",
+            "https://www.royalcanin.com/jp-shop/dogs/products/retail-products/mini-adult-3001?ean=3182550793124",
+            "https://acana.net/products/orijen-puppy",
+            "https://www.petline.co.jp/cat/MFA/U5235/",
+            "https://www.npf.co.jp/products/detail.php?id=99",
+            "https://www.npf.co.jp/products/jsp-cat-food",
+        ]
+        for url in accepted:
+            with self.subTest(accepted_url=url):
+                self.assertTrue(auto_collect_all.is_valid_official_url(url))
+
+    def test_pick_official_url_skips_images_and_selects_product_page(self):
+        """候補に画像URLが先頭にあっても除外し、商品ページURLを採用する。"""
+        picked = auto_collect_all._pick_official_url(
+            [
+                "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                "https://www.npf.co.jp/assets/img/banner.JPG?v=2",
+                "https://www.npf.co.jp/products/cat-food.html",
+            ]
+        )
+        self.assertEqual(picked, "https://www.npf.co.jp/products/cat-food.html")
+
+        # 画像URLのみの場合は空文字を返す
+        self.assertEqual(
+            auto_collect_all._pick_official_url(
+                [
+                    "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                    "https://www.npf.co.jp/assets/app.js?v=1",
+                ]
+            ),
+            "",
+        )
+
+        # Grounding のリダイレクト先が画像URLならスキップし、次の商品ページURLを採用する
+        class FakeRedirectResp:
+            def __init__(self, url, content_type="text/html; charset=utf-8"):
+                self.url = url
+                self.headers = {"Content-Type": content_type}
+
+            def close(self):
+                pass
+
+        redirect_map = {
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/1": FakeRedirectResp(
+                "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                "image/png",
+            ),
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/2": FakeRedirectResp(
+                "https://www.npf.co.jp/media/serve?id=55",
+                "image/webp",
+            ),
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/3": FakeRedirectResp(
+                "https://www.npf.co.jp/products/cat-food.html",
+                "text/html; charset=utf-8",
+            ),
+        }
+
+        with patch(
+            "auto_collect_all.requests.get",
+            side_effect=lambda url, **_kwargs: redirect_map[url],
+        ):
+            picked_from_chunks = auto_collect_all._pick_official_url(
+                ["https://www.npf.co.jp/assets/img/kv_obi_sp.png?v=1"],
+                grounding_chunks=[
+                    ("https://vertexaisearch.cloud.google.com/grounding-api-redirect/1", "NPF"),
+                    ("https://vertexaisearch.cloud.google.com/grounding-api-redirect/2", "NPF"),
+                    ("https://vertexaisearch.cloud.google.com/grounding-api-redirect/3", "NPF 公式商品ページ"),
+                ],
+            )
+        self.assertEqual(picked_from_chunks, "https://www.npf.co.jp/products/cat-food.html")
+
+    def test_finalize_copy_result_merge_and_choose_page_reject_image_urls(self):
+        """_finalize_copy_result / merge_into_existing / choose_official_page でも画像URLをa8へ採用しない。"""
+        orig_key = auto_collect_all.GEMINI_API_KEY
+        valid_desc = "1歳以上の成猫向けに設計されたドライフードです。食物繊維のバランスに配慮し、日々の毛玉ケアをサポートします。"
+        try:
+            auto_collect_all.GEMINI_API_KEY = "test-api-key"
+            res_with_fallback = auto_collect_all._finalize_copy_result(
+                {
+                    "official_name": "テスト猫フード",
+                    "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                    "source_urls": [
+                        "https://www.npf.co.jp/assets/img/sub.webp?v=2",
+                        "https://www.npf.co.jp/products/cat-food.html",
+                    ],
+                    "safe_desc_ja": valid_desc,
+                    "tags": ["cat", "adult"],
+                },
+                "",
+                "テスト猫フード 500g",
+                None,
+                {"cat", "adult"},
+            )
+            self.assertEqual(res_with_fallback["official_url"], "https://www.npf.co.jp/products/cat-food.html")
+
+            res_images_only = auto_collect_all._finalize_copy_result(
+                {
+                    "official_name": "テスト猫フード",
+                    "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                    "source_urls": ["https://www.npf.co.jp/assets/img/sub.jpg?v=1"],
+                    "safe_desc_ja": valid_desc,
+                    "tags": ["cat", "adult"],
+                },
+                "",
+                "テスト猫フード 500g",
+                None,
+                {"cat", "adult"},
+            )
+            self.assertEqual(res_images_only["official_url"], "")
+        finally:
+            auto_collect_all.GEMINI_API_KEY = orig_key
+
+        existing = {"jan": "4900000000001", "name": "旧", "a8": "#"}
+        merged = auto_collect_all.merge_into_existing(
+            existing,
+            {"jan": "4900000000001", "a8": "https://www.npf.co.jp/assets/img/kv_obi_sp.png"},
+            list(auto_collect_all.FIELD_NAMES),
+        )
+        self.assertEqual(merged["a8"], "#")
+
+        page = auto_collect_all.choose_official_page(
+            [
+                {
+                    "title": "【公式】ナチュラルペットフーズ",
+                    "url": "https://www.npf.co.jp/products/kv_obi_sp.png",
+                    "text": "ナチュラルペットフーズ 猫フード",
+                },
+                {
+                    "title": "【公式】ナチュラルペットフーズ 猫フード",
+                    "url": "https://www.npf.co.jp/products/cat-food.html",
+                    "text": "ナチュラルペットフーズ 猫フード",
+                },
+            ],
+            "ナチュラルペットフーズ 猫フード",
+        )
+        self.assertIsNotNone(page)
+        self.assertEqual(page["url"], "https://www.npf.co.jp/products/cat-food.html")
 
 
 if __name__ == "__main__":
