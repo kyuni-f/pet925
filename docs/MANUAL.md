@@ -184,13 +184,13 @@ javascript:(function(){const el=document.querySelector('main,article,[role="main
 2. 名前は取れたが画像が無い場合、**画像だけ** Item Search → 容量違いの兄弟SKU → Yahoo の順で補完する（商品名はカタログのまま）。
 3. 製品そのものが取れなければ **楽天 Item Search API**（画像ありの出品を最大10件見て `r.r10s.jp`、次に `data/image_shops.csv` の上から順のショップを優先）。
 4. それでも失敗したら **Yahoo!ショッピング API**（画像にショップロゴが入ることがある）。
-5. 複数商品は **最大5商品ずつバッチ化（1回の呼び出し）** し、`GEMINI_API_KEY` の **Google検索連携**でメーカー公式情報を探索・確認する。モールURLは除外し、メーカー公式と判断できるURLを `a8` 候補にする。Google検索連携がクォータ上限に達した場合は、通常モード（検索なし・楽天情報ベース）へフォールバックし、要確認フラグを付与する。
+5. 複数商品は **最大5商品ずつバッチ化（1回の呼び出し）** し、`GEMINI_API_KEY` の **Google検索連携**でメーカー公式情報を探索・確認する。モールURLに加えて画像・静的アセットURL（`.png`/`.jpg`/`.webp`/`.svg`/`.css`/`.js` 等、大文字小文字・クエリ文字列付き・リダイレクト先の非HTML `Content-Type` を含む）も除外し、メーカー公式の商品ページURLだけを `a8` 候補にする。Google検索連携がクォータ上限に達した場合は、通常モード（検索なし・楽天情報ベース）へフォールバックし、要確認フラグを付与する。
 6. **説明文の文字数対策と安全チェック**:
    - プロンプトでは **55〜65字** を目安に指示し、最終採用ガードは **48〜72字**（`DESC_MIN_LEN = 48`、`DESC_MAX_LEN = 72`）。
    - 初回生成で 48字未満 または 72字超 になった商品だけを対象に、**通常モード（検索なし）で1回だけまとめて文字数調整リトライ**を行う（呼び出し上限到達時はスキップ、リトライは最大1回）。
    - リトライ後も **薬機法・景表法チェック（禁止語ガード: `膀胱炎`、`腎臓病`、`健康寿命`、`治療`、`完治`、`必ず`、`絶対`、`圧倒的`、`高品質`、`first class`）** と 48〜72字の最終ガードを維持し、不適合なら不採用（既存の説明文を残し `collect_review.txt` に記録）。
    - タグは `tags.csv` の許可キーから選定し、動物種整合と並び順を整える。根拠不足や不一致は `collect_review.txt` に出す。
-7. 公式情報から商品名が取れれば `name` に反映する。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
+7. 公式情報から商品名が取れれば `name` に反映する。容量は商品名から外し、`size` が空または `#` のときだけ `size` 列へ入れる（全角数字・全角ピリオド `．`/`｡`・スペース・記号直後の小数値や桁区切り `1,800g` 等も `1.8kg` / `1800g` の半角小文字へ正規化）。画面には出ない。同じブランドで同じ商品名でも、JANが違えば別商品としてビルドを通す。
 8. メーカー名が取れたら `brand` 列にそのまま入れる。取れなければ空欄。
 9. `data/products.csv` に **新規追加**、または **既存 JAN の一部列を更新**する。最後に JAN 順へ並べ替えて保存する。要確認は `collect_review.txt` に書く。
 
@@ -217,7 +217,7 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 自動の商品名・タグ・ブランドは完璧ではありません。`pet925_master.ods` の `products` シートか `products.csv` で直してから公開してください。
 
-公式商品ページ（`a8`）は、Gemini の Google検索連携で得た候補から採用します。メーカーページと判断できる URL を優先し、既に入っている `a8` は上書きしません。
+公式商品ページ（`a8`）は、Gemini の Google検索連携で得た候補から採用します。モールURLや画像・静的アセットURL（`.png`/`.jpg`/`.css`/`.js` 等）を自動除外し、メーカー商品ページと判断できる URL を優先します。既に入っている `a8` は上書きしません。
 
 ---
 
@@ -246,13 +246,13 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 ### ローカルでの確認手順
 
-1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 10件`、`犬 皮膚ケア フード 3件`）。件数指定はデフォルト10件・上限20件（`#` 始まりの行はコメント扱い）。
+1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 5件`、`犬 皮膚ケア フード 3件`）。件数指定を省略した場合は **デフォルト5件**・上限20件（`#` 始まりの行はコメント扱い）。
 2. ローカルで試すときは `npm run discover:auto`（`auto_discover.py`）を実行する。
    - Gemini（Google検索連携。上限時は通常モードへフォールバック）で、楽天カタログ照合の予備候補も含め多めに候補商品を探す（既存の `data/products.csv` にある商品名・JANは除外）。
    - **楽天優先で単品最小容量13桁JANを特定する（Gemini消費を最小化）**:
-     1. 初回リサーチでJANが付いていれば楽天 Product Search API でブランド・商品名・動物種を再検証（Gemini追加消費なし）。
+     1. 初回リサーチでJANが付いていれば楽天 Product Search API で **JAN完全一致・動物種・ブランド・ケア目的** を再検証（楽天の長文商品名でも4条件が合えば採用。Gemini追加消費なし）。
      2. 未特定なら楽天 Product Search API の段階キーワード検索で最小容量JANを特定（Gemini追加消費なし）。
-     3. 楽天だけで決まらない場合のみ、呼び出し上限の範囲内で Gemini Grounding 補完へフォールバックし、見つかったJANも楽天APIで再検証する。
+     3. 楽天だけで決まらない場合のみ、呼び出し上限の範囲内で Gemini Grounding 補完へフォールバックし、見つかったJANも同じく楽天APIで4条件を再検証する。
    - 特定できた未登録JANを `data/jan_list.csv` に書き出す。
 3. そのまま `python3 auto_collect_all.py data/jan_list.csv` を実行すると、楽天APIで画像・価格を取り込み、Gemini で最大5件まとめて説明文・タグ・公式URLを生成して `data/products.csv` を更新する。
 4. `python3 csv_to_json.py` で公開用JSON（`product_data.json` / `product_data_*.json` / `data_master.js`）を更新する。
@@ -277,12 +277,18 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 - **`data/products.csv` が更新された push**（`data/theme_list.txt` が未変更のとき）:
   - `csv_to_json.py` のみ実行して公開用JSON・`data_master.js` を自動コミット＆push
 
+**完了したかどうかの確認方法（GitHub 画面）**:
+1. リポジトリ上部の **Actions** タブを開く → `auto_discover_publish` と、その直後に走る `pages build and deployment` の両方が **緑のチェックマーク（✅）** になっていれば完了。
+2. `data/theme_list.txt` を開く → **中身が空になっていれば** 1件以上見つかって自動追加済み（テーマが残っている場合は 0件で見つからなかったサイン）。
+3. 公開サイト（`https://kyuni-f.github.io/pet925/`）を再読み込み（スマホなら下に引っ張って更新）すると、追加された商品が検索に出る。
+
 ### Gemini API の呼び出し最適化・安全ガード・課金設定の目安
 
 API のクォータ消費と想定外課金を抑えるため、コード側に次の最適化・ガードを組み込んでいます。
 
 | 仕組み | 内容 |
 |---|---|
+| **デフォルトモデル最優先化** | `auto_collect_all.py` / `desc_helper.py` とも **`gemini-3.1-flash-lite`** を最優先デフォルトに設定（環境変数 `GEMINI_MODEL` で上書き可）。`/v1beta/models` の取得済み候補も2回目以降で再利用し、404モデルへの空振りを防止 |
 | **バッチ化** | `auto_collect_all.py` の説明文・タグ・公式URL生成を **最大5商品まとめて1回**（`GEMINI_COPY_BATCH_SIZE = 5`）に集約 |
 | **楽天優先JAN特定** | `auto_discover.py` は初回JANの楽天検証→楽天検索を優先し、楽天で決まらない商品だけ Gemini 補完を使う |
 | **1実行あたりの回数上限ガード** | 環境変数 `GEMINI_MAX_CALLS_PER_RUN`（**デフォルト 10回/実行**）で `auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py` 共通の上限を設定。到達後はAPIを呼ばず安全に停止する |
@@ -512,6 +518,7 @@ npm run check:links
 | `RAKUTEN_ACCESS_KEY` | JAN 収集と商品名収集（必須） |
 | `YAHOO_CLIENT_ID` | 楽天が失敗したとき、または商品名収集でカタログ画像が空のときのフォールバック |
 | `GEMINI_API_KEY` | Google検索連携つきの説明文・タグ生成、商品名起点の最小容量JAN探索、`auto_discover.py` のテーマ収集（`collect:all`、`collect:names`、`discover:auto`、`desc:helper`） |
+| `GEMINI_MODEL` | （任意）使用する Gemini モデル名の上書き。未設定時のデフォルトは **`gemini-3.1-flash-lite`**（`auto_collect_all.py` / `desc_helper.py` 共通） |
 | `GEMINI_MAX_CALLS_PER_RUN` | （任意）1プロセスあたりの Gemini API 呼び出し回数上限。未設定時のデフォルトは **10回/実行**（`auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py` 共通の安全ガード） |
 | `FORMSPREE_FORM_ID` | 利用規約モーダルの問い合わせフォーム。`https://formspree.io/f/` の後ろのID。宛先メールは Formspree 側に置く |
 

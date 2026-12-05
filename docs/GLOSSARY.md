@@ -67,7 +67,7 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `jan_list.csv` | 「今回集めたい JAN」の入力リスト。実行後は空にならない。既存 JAN の再実行は名前・画像・説明などを上書きする。 |
 | `data/jan_list.csv` | テーマ収集（`auto_discover.py`）の出力先。`auto_collect_all.py` の入力にそのまま渡す。 |
 | `name_list.csv` | 商品名収集の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない。 |
-| `data/theme_list.txt` | テーマ収集の入力。1行に1テーマ（例: `猫 腎臓ケア フード 10件`）。 |
+| `data/theme_list.txt` | テーマ収集の入力。1行に1テーマ（例: `猫 腎臓ケア フード 5件`、件数省略時はデフォルト5件）。 |
 | `name_collect_review.txt` | 商品名収集の要確認メモ。見送りや同じ JAN・同じ商品名の理由。実行のたびに上書き。Git管理外。直す場所は確認ページ。 |
 | `collect_review.txt` | JAN収集の要確認メモ。公式ページを特定できない、年齢や犬猫の表示が食い違う、Geminiが失敗した、など。実行のたびに上書き。Git管理外。直す場所は `products.csv`。 |
 | `data/comments.csv` | 検索結果上部の店員コメント（PC/スマホ共通）。`animal` / `cond` / `keyword`。セル内改行はダブルクォートで囲むと画面でも改行。本文の型は「説明 → ポイント → 注意点 → 当サイトは」。 |

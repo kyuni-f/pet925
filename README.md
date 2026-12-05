@@ -22,13 +22,13 @@
 - **`common.js`** : `main.js`と`search_worker.js`の両方から読み込まれる共通ロジック。検索キーワードの正規化`normalize()`と、種類枠の判定（`isKindCategory` / `itemMatchesKind` / 枠の並び順）
 - **`comment_logic.js`** : 店員コメント（`pickStoreComments()` / `pickKeywordComments()` / 検索語→condタグ紐付け）と、検索画面のよく検索されているワード（`pickPopularSearchWords()`）の選定ロジック。DOM操作から分離し、Jestでのユニットテストを可能にしている
 - **`jsconfig.json`** : エディタ上の型チェック設定。`checkJs`は全体では無効にし、ファイル先頭に`// @ts-check`があるファイル（`common.js`/`comment_logic.js`）だけがオプトインで検査される。`main.js`/`data_master.js`は`// @ts-check`を付けていないため検査対象外（ただしグローバル変数の補完・定義ジャンプのために`include`には含めている）
-- **`tests/`** : ユニットテスト。JS 側は Jest（`npm test`）、Python 側（Gemini 安全ガード・文字数リトライ・犬猫誤マッチ防止）は `tests/test_gemini_and_discover.py`（`python3 -m unittest discover -s tests`）
+- **`tests/`** : ユニットテスト。JS 側は Jest（`npm test`）、Python 側（Gemini 安全ガード・モデル優先順位・文字数リトライ・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外）は `tests/test_gemini_and_discover.py`（`python3 -m unittest discover -s tests`）
 - **`product_data.json`** : 検索エンジンが読み込む商品データベース（メタ情報）
 - **`product_data_*.json`** : 商品データの分割チャンク（ビルド時に生成）
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
-- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv` / `data/jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。複数商品は最大5件バッチで Gemini（Google検索連携。上限時は通常モードへフォールバック）に渡し、55〜65字目安（最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法禁止語チェック維持）の説明文とタグ・公式URL候補を生成する。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。食い違いと失敗は `collect_review.txt`（Git管理外）
+- **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv` / `data/jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。複数商品は最大5件バッチで Gemini（デフォルト `gemini-3.1-flash-lite` 最優先・`GEMINI_MODEL` で上書き可・Google検索連携／上限時は通常モードへフォールバック）に渡し、55〜65字目安（最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法禁止語チェック維持）の説明文とタグ・公式URL候補（モールURLおよび画像・静的アセットURLを除外）を生成する。容量抽出は全角小数・記号直後表記にも対応。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。食い違いと失敗は `collect_review.txt`（Git管理外）
 - **`collect_from_names.py`** : ブランドと商品名（`name_list.csv`）から収集する。楽天 Product Search は1商品につき1回で、その応答の JAN と画像を使う。終わるとブラウザの確認ページが開き、「CSVに反映」で商品名・ブランド・タグ・説明文・容量だけを書き戻す（`npm run collect:names`）。ビルドはしない
-- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 10件」）をもとに、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
+- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 5件」、件数省略時はデフォルト5件）をもとに、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
 - **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py` → `csv_to_json.py` を自動実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持）。`data/products.csv` 更新 push では `csv_to_json.py` のみ実行
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）

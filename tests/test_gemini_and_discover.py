@@ -552,6 +552,15 @@ class TestDescriptionLengthRetry(unittest.TestCase):
 
 
 class TestRakutenSpeciesAndFallbackMatching(unittest.TestCase):
+    def test_parse_theme_limit_defaults_to_5_and_parses_explicit_count(self):
+        """件数省略時のデフォルトは5件、明示指定・全角数字・上下限クランプも正しく動く。"""
+        self.assertEqual(auto_discover.DEFAULT_THEME_LIMIT, 5)
+        self.assertEqual(auto_discover.parse_theme_limit("セレクトバランス 犬 心臓 フード"), 5)
+        self.assertEqual(auto_discover.parse_theme_limit("猫 毛玉ケア フード 2件"), 2)
+        self.assertEqual(auto_discover.parse_theme_limit("猫 腎臓ケア フード ３件"), 3)
+        self.assertEqual(auto_discover.parse_theme_limit("犬 フード 50件"), auto_discover.MAX_THEME_LIMIT)
+        self.assertEqual(auto_discover.parse_theme_limit("犬 フード 0件"), 1)
+
     def test_species_detection_and_inulin_false_positive_protection(self):
         """犬・猫の動物種判定とイヌリン等の誤判定回避を確認する。"""
         self.assertEqual(auto_discover.detect_species("猫 毛玉ケア フード 2件"), "cat")
