@@ -1,4 +1,4 @@
-const siteVersion = '20261202133437';
+const siteVersion = '20261205054446';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -195,10 +195,7 @@ const image_shops = [
 ];
 const jan_list = [
     {
-        "0052742595702": "0052742595603"
-    },
-    {
-        "0052742595702": "0052742048727"
+        "4987817611062": "4902418001777"
     }
 ];
 const comments = [
