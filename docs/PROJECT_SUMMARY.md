@@ -781,7 +781,7 @@
 - **ショップ**: URL が `#` のとき、括弧内の説明を外し、商品名がブランドで始まっていればブランドは重ねない。それ以外はブランド名＋商品名。JAN では検索しない。アフィリエイト提携は停止（#50 #61）
 - **問い合わせ**: Formspree。宛先メールはサイトに出さない（#76）
 - **公開・ブランチ／PR運用**: コードや仕様書変更は本番（`main`）を壊さないよう作業用ブランチ（下書きレーン）で修正・テストし、PR をマージ（`Merge pull request` → `Confirm merge`、完了後に `Delete branch` 可）して本番反映する。`data/theme_list.txt` や `data/products.csv` 更新時は `.github/workflows/auto_discover_publish.yml` が自動収集・ビルド・自動コミットを実行する（新規JAN 0件時は `theme_list.txt` を保持）。Pages は `main` のファイルをそのまま配信するため生成 JSON は Git に入れる（#81 #84 #89 #105 #106）
-- **品質**: JS 側は Jest（2スイート・42件）、Python 側は `unittest`（`tests/test_gemini_and_discover.py` 28件で Gemini 上限ガード・モデル優先順位・404除外・429高速切替・文字数リトライ・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外をモック検証）。リンク切れは任意の `npm run check:links`（#80 #83 #99 #106 #107）
+- **品質**: JS 側は Jest（2スイート・42件）、Python 側は `unittest`（`tests/test_gemini_and_discover.py` 29件で Gemini 上限ガード・モデル優先順位・404除外・429高速切替・文字数リトライ・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外・テーマデフォルト件数をモック検証）。リンク切れは任意の `npm run check:links`（#80 #83 #99 #106 #107）
 - **説明文・テーマ自動収集・Gemini 安全ガード**: `auto_discover.py` は楽天優先で最小容量JANを特定し、Gemini 由来JANは楽天APIの JAN完全一致＋動物種・ブランド・ケア目的で検証する。犬・猫の動物種判定（イヌリン誤判定回避含む）・ケア目的語グループ一致・語句一致厳格化で誤マッチを防止する。`auto_collect_all.py` はデフォルトモデルを `gemini-3.1-flash-lite` 最優先（`GEMINI_MODEL` で上書き可）とし、最大5商品まとめてバッチ生成・55〜65字目安・最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法の禁止語チェックを維持する。容量抽出は全角数字・全角ピリオド（`．`/`｡` 等）・スペース・記号直後の小数値も半角小文字（例: `1.8kg`）へ正規化する。全スクリプト共通で `GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード、404モデル自動除外、クォータ超過429の高速切替・通常モードフォールバックを備える。Google Search Grounding の安定運用には Paid Tier 課金設定＋月額予算アラート目安（500〜1,000円程度）を推奨。`a8` は未設定のときだけメーカー公式の商品ページURL（モールURL・画像/静的アセットURL・非HTML `Content-Type` を除外）を採用し、要確認は `collect_review.txt`（#105 #106 #107）
 - **シェア画像**: `og-image.jpg`（#85）
 - **カード飾り**: `label` は画像左上バッジ、`promo` は説明文下のオレンジ文言。絞り込みは未接続（#88）
@@ -839,7 +839,7 @@ Gemini に相談する際は、以下の情報をコンテキストとして渡�
     - **容量（`size`）抽出の全角小数対応（PR #6）**: `WEIGHT_RE` と `_normalize_weight_token()` / `extract_weight()` を強化し、全角数字・全角ピリオド/句点（`．`/`｡`/`。`/`․`/`﹒`）・スペース・全角単位（`ｋｇ`/`ｇ`/`㎏`）・桁区切り（`1,800g`）・記号直後の小数値（`(1.8kg)`、`c/d1.8kg` 等）を半角小文字（`1.8kg` 等）へ正規化。`collect_from_names.weight_grams()` も共通化。
     - **Gemini モデル優先順位の最適化（PR #6）**: `auto_collect_all.py` / `desc_helper.py` のデフォルトを `gemini-3.1-flash-lite` 最優先へ変更し、`GEMINI_MODEL` 環境変数オーバーライドと `/v1beta/models` キャッシュ再利用を追加。
     - **公式URL（`a8`）の画像・静的アセット除外ガード（PR #6）**: `is_static_asset_url()` / `_is_non_page_content_type()` / `is_valid_official_url()` を追加し、画像や `.css`/`.js` 等の静的アセットURL（大文字小文字・クエリ付き・リダイレクト先 `Content-Type` 含む）を選定・確定・マージの各段階で除外。
-    - **ユニットテスト拡充**: `tests/test_gemini_and_discover.py` を 28件へ拡充し、Jest 42件と合わせて全件通過を確認。
+    - **ユニットテスト拡充**: `tests/test_gemini_and_discover.py` を 29件へ拡充し、Jest 42件と合わせて全件通過を確認。テーマの件数省略時デフォルトも 5件（`DEFAULT_THEME_LIMIT = 5`）へ調整。
 - **学び**: 実運用テストで見つかった細部のエッジケース（全角小数・404空振り・公式ドメイン内の画像URL）を1つずつユニットテスト付きで潰すことで、自動収集パイプラインの精度と安定性を本番レベルへ引き上げられた。
 
 **最終更新日**: 2026年12月5日（PR #5〜#6 仕様反映：JAN完全一致検証、容量抽出の全角小数対応、gemini-3.1-flash-lite最優先化、公式URL画像・静的アセット除外をドキュメント化）

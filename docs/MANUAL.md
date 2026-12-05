@@ -246,7 +246,7 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 ### ローカルでの確認手順
 
-1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 10件`、`犬 皮膚ケア フード 3件`）。件数指定はデフォルト10件・上限20件（`#` 始まりの行はコメント扱い）。
+1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 5件`、`犬 皮膚ケア フード 3件`）。件数指定を省略した場合は **デフォルト5件**・上限20件（`#` 始まりの行はコメント扱い）。
 2. ローカルで試すときは `npm run discover:auto`（`auto_discover.py`）を実行する。
    - Gemini（Google検索連携。上限時は通常モードへフォールバック）で、楽天カタログ照合の予備候補も含め多めに候補商品を探す（既存の `data/products.csv` にある商品名・JANは除外）。
    - **楽天優先で単品最小容量13桁JANを特定する（Gemini消費を最小化）**:
@@ -276,6 +276,11 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
   - **新規JANが0件のとき**: `data/theme_list.txt` は消去せず保持（原因確認や再実行をしやすくするため）
 - **`data/products.csv` が更新された push**（`data/theme_list.txt` が未変更のとき）:
   - `csv_to_json.py` のみ実行して公開用JSON・`data_master.js` を自動コミット＆push
+
+**完了したかどうかの確認方法（GitHub 画面）**:
+1. リポジトリ上部の **Actions** タブを開く → `auto_discover_publish` と、その直後に走る `pages build and deployment` の両方が **緑のチェックマーク（✅）** になっていれば完了。
+2. `data/theme_list.txt` を開く → **中身が空になっていれば** 1件以上見つかって自動追加済み（テーマが残っている場合は 0件で見つからなかったサイン）。
+3. 公開サイト（`https://kyuni-f.github.io/pet925/`）を再読み込み（スマホなら下に引っ張って更新）すると、追加された商品が検索に出る。
 
 ### Gemini API の呼び出し最適化・安全ガード・課金設定の目安
 
