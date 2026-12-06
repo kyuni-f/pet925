@@ -1040,30 +1040,35 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
 
     def test_pick_official_url_skips_images_and_selects_product_page(self):
         """候補に画像URLが先頭にあっても除外し、商品ページURLを採用する。"""
-        picked = auto_collect_all._pick_official_url(
-            [
-                "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
-                "https://www.npf.co.jp/assets/img/banner.JPG?v=2",
-                "https://www.npf.co.jp/products/cat-food.html",
-            ]
-        )
-        self.assertEqual(picked, "https://www.npf.co.jp/products/cat-food.html")
-
-        # 画像URLのみの場合は空文字を返す
-        self.assertEqual(
-            auto_collect_all._pick_official_url(
+        with patch(
+            "auto_collect_all.probe_official_page_url",
+            side_effect=lambda u, **_k: u if auto_collect_all.is_valid_official_url(u) else "",
+        ):
+            picked = auto_collect_all._pick_official_url(
                 [
                     "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
-                    "https://www.npf.co.jp/assets/app.js?v=1",
+                    "https://www.npf.co.jp/assets/img/banner.JPG?v=2",
+                    "https://www.npf.co.jp/products/cat-food.html",
                 ]
-            ),
-            "",
-        )
+            )
+            self.assertEqual(picked, "https://www.npf.co.jp/products/cat-food.html")
+
+            # 画像URLのみの場合は空文字を返す
+            self.assertEqual(
+                auto_collect_all._pick_official_url(
+                    [
+                        "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                        "https://www.npf.co.jp/assets/app.js?v=1",
+                    ]
+                ),
+                "",
+            )
 
         # Grounding のリダイレクト先が画像URLならスキップし、次の商品ページURLを採用する
         class FakeRedirectResp:
-            def __init__(self, url, content_type="text/html; charset=utf-8"):
+            def __init__(self, url, content_type="text/html; charset=utf-8", status_code=200):
                 self.url = url
+                self.status_code = status_code
                 self.headers = {"Content-Type": content_type}
 
             def close(self):
@@ -1082,6 +1087,11 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
                 "https://www.npf.co.jp/products/cat-food.html",
                 "text/html; charset=utf-8",
             ),
+            "https://www.npf.co.jp/products/cat-food.html": FakeRedirectResp(
+                "https://www.npf.co.jp/products/cat-food.html",
+                "text/html; charset=utf-8",
+                200,
+            ),
         }
 
         with patch(
@@ -1098,44 +1108,134 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
             )
         self.assertEqual(picked_from_chunks, "https://www.npf.co.jp/products/cat-food.html")
 
+    def test_probe_official_page_url_rejects_404_and_keeps_200(self):
+        """公式URLの到達確認で404は除外し、200は採用する。"""
+        class FakeResp:
+            def __init__(self, url, status_code, content_type="text/html"):
+                self.url = url
+                self.status_code = status_code
+                self.headers = {"Content-Type": content_type}
+
+            def close(self):
+                pass
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=FakeResp(
+                "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+                404,
+            ),
+        ):
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url(
+                    "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine"
+                ),
+                "",
+            )
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 200),
+        ):
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
+                "https://www.petline.co.jp/drs/care/e4200/",
+            )
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 403),
+        ):
+            # ボット遮断(403)は形が正しければ候補として残す
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
+                "https://www.petline.co.jp/drs/care/e4200/",
+            )
+
+    def test_trim_description_hard_fit_and_finalize_rejects_404_official_url(self):
+        """長すぎる説明文は切り詰めて採用し、404の公式URLは空にする。"""
+        long_desc = (
+            "心臓の健康維持に配慮しナトリウム量を調整した犬用食事療法食のウェットタイプで"
+            "毎日の食事管理を無理なくサポートするための選択肢としておすすめですよね"
+        )
+        self.assertGreater(len(long_desc), auto_collect_all.DESC_MAX_LEN)
+        soft = auto_collect_all._trim_description(long_desc)
+        self.assertGreater(len(soft), auto_collect_all.DESC_MAX_LEN)
+        hard = auto_collect_all._trim_description(long_desc, hard_fit=True)
+        self.assertTrue(auto_collect_all.DESC_MIN_LEN <= len(hard) <= auto_collect_all.DESC_MAX_LEN)
+
+        orig_key = auto_collect_all.GEMINI_API_KEY
+        try:
+            auto_collect_all.GEMINI_API_KEY = "test-api-key"
+            with patch(
+                "auto_collect_all.probe_official_page_url",
+                side_effect=lambda u, **_k: "" if "cardiac-wet-canine" in u else u,
+            ):
+                res = auto_collect_all._finalize_copy_result(
+                    {
+                        "official_name": "犬用 心臓サポート ウェット 缶",
+                        "official_url": "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+                        "source_urls": [
+                            "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+                            "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac",
+                        ],
+                        "safe_desc_ja": long_desc,
+                        "tags": ["dog", "adult"],
+                    },
+                    "",
+                    "ロイヤルカナン 犬用 心臓サポート ウェット 缶 200g",
+                    None,
+                    {"dog", "adult"},
+                )
+            self.assertEqual(res["official_url"], "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac")
+            self.assertTrue(res["write_desc"])
+            self.assertTrue(auto_collect_all.DESC_MIN_LEN <= len(res["desc"]) <= auto_collect_all.DESC_MAX_LEN)
+            self.assertTrue(any("切り詰めて採用" in note for note in res["notes"]))
+        finally:
+            auto_collect_all.GEMINI_API_KEY = orig_key
+
     def test_finalize_copy_result_merge_and_choose_page_reject_image_urls(self):
         """_finalize_copy_result / merge_into_existing / choose_official_page でも画像URLをa8へ採用しない。"""
         orig_key = auto_collect_all.GEMINI_API_KEY
         valid_desc = "1歳以上の成猫向けに設計されたドライフードです。食物繊維のバランスに配慮し、日々の毛玉ケアをサポートします。"
         try:
             auto_collect_all.GEMINI_API_KEY = "test-api-key"
-            res_with_fallback = auto_collect_all._finalize_copy_result(
-                {
-                    "official_name": "テスト猫フード",
-                    "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
-                    "source_urls": [
-                        "https://www.npf.co.jp/assets/img/sub.webp?v=2",
-                        "https://www.npf.co.jp/products/cat-food.html",
-                    ],
-                    "safe_desc_ja": valid_desc,
-                    "tags": ["cat", "adult"],
-                },
-                "",
-                "テスト猫フード 500g",
-                None,
-                {"cat", "adult"},
-            )
-            self.assertEqual(res_with_fallback["official_url"], "https://www.npf.co.jp/products/cat-food.html")
+            with patch(
+                "auto_collect_all.probe_official_page_url",
+                side_effect=lambda u, **_k: u if auto_collect_all.is_valid_official_url(u) else "",
+            ):
+                res_with_fallback = auto_collect_all._finalize_copy_result(
+                    {
+                        "official_name": "テスト猫フード",
+                        "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                        "source_urls": [
+                            "https://www.npf.co.jp/assets/img/sub.webp?v=2",
+                            "https://www.npf.co.jp/products/cat-food.html",
+                        ],
+                        "safe_desc_ja": valid_desc,
+                        "tags": ["cat", "adult"],
+                    },
+                    "",
+                    "テスト猫フード 500g",
+                    None,
+                    {"cat", "adult"},
+                )
+                self.assertEqual(res_with_fallback["official_url"], "https://www.npf.co.jp/products/cat-food.html")
 
-            res_images_only = auto_collect_all._finalize_copy_result(
-                {
-                    "official_name": "テスト猫フード",
-                    "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
-                    "source_urls": ["https://www.npf.co.jp/assets/img/sub.jpg?v=1"],
-                    "safe_desc_ja": valid_desc,
-                    "tags": ["cat", "adult"],
-                },
-                "",
-                "テスト猫フード 500g",
-                None,
-                {"cat", "adult"},
-            )
-            self.assertEqual(res_images_only["official_url"], "")
+                res_images_only = auto_collect_all._finalize_copy_result(
+                    {
+                        "official_name": "テスト猫フード",
+                        "official_url": "https://www.npf.co.jp/assets/img/kv_obi_sp.png",
+                        "source_urls": ["https://www.npf.co.jp/assets/img/sub.jpg?v=1"],
+                        "safe_desc_ja": valid_desc,
+                        "tags": ["cat", "adult"],
+                    },
+                    "",
+                    "テスト猫フード 500g",
+                    None,
+                    {"cat", "adult"},
+                )
+                self.assertEqual(res_images_only["official_url"], "")
         finally:
             auto_collect_all.GEMINI_API_KEY = orig_key
 

@@ -787,6 +787,44 @@ def is_valid_official_url(url):
     return True
 
 
+_OFFICIAL_URL_DEAD_STATUSES = {400, 404, 410, 451}
+_OFFICIAL_URL_SOFT_BLOCK_STATUSES = {401, 403, 429}
+
+
+def probe_official_page_url(url, timeout=8):
+    """
+    公式ページとして到達可能なURLなら最終URLを返す。
+    404/410 等の明確なデッドリンクは空文字。403等のボット遮断は形が正しければ候補として残す。
+    """
+    clean = _http_url(url)
+    if not clean or not is_valid_official_url(clean):
+        return ""
+    try:
+        resp = requests.get(
+            clean,
+            allow_redirects=True,
+            timeout=timeout,
+            stream=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; pet925-link-check/1.0)"},
+        )
+        final_url = _http_url(resp.url) or clean
+        status = int(getattr(resp, "status_code", 0) or 0)
+        content_type = (resp.headers or {}).get("Content-Type") or ""
+        resp.close()
+    except Exception:
+        return ""
+
+    if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
+        return ""
+    if _is_non_page_content_type(content_type):
+        return ""
+    if not is_valid_official_url(final_url):
+        return ""
+    if status in _OFFICIAL_URL_SOFT_BLOCK_STATUSES or 200 <= status < 300:
+        return final_url
+    return ""
+
+
 def official_search_query(product_name):
     """容量と宣伝括弧を外した商品名に「公式」を足す。JANは検索に使わない。"""
     name = SHOP_JUNK_RE.sub(" ", product_name or "")
@@ -983,8 +1021,11 @@ def _resolve_grounding_url(url):
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             final_url = _http_url(resp.url)
+            status = int(getattr(resp, "status_code", 0) or 0)
             content_type = (resp.headers or {}).get("Content-Type") or ""
             resp.close()
+            if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
+                return ""
             if _is_non_page_content_type(content_type):
                 return ""
             return final_url
@@ -1000,8 +1041,11 @@ def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
         if not url or url in seen:
             continue
         seen.add(url)
-        if is_valid_official_url(url):
-            return url
+        if not is_valid_official_url(url):
+            continue
+        probed = probe_official_page_url(url)
+        if probed:
+            return probed
 
     resolved_attempts = 0
     for uri, title in grounding_chunks or []:
@@ -1010,27 +1054,39 @@ def _pick_official_url(direct_urls, grounding_chunks=None, max_resolve=4):
         seen.add(uri)
         if _looks_like_mall_title(title):
             continue
+        candidate = ""
         if is_valid_official_url(uri):
-            return uri
-        host = _host_of(uri)
-        if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
-            if resolved_attempts >= max_resolve:
-                continue
-            resolved_attempts += 1
-            final_url = _resolve_grounding_url(uri)
-            if final_url and is_valid_official_url(final_url):
-                return final_url
+            candidate = uri
+        else:
+            host = _host_of(uri)
+            if host == "vertexaisearch.cloud.google.com" or host.endswith(".vertexaisearch.cloud.google.com"):
+                if resolved_attempts >= max_resolve:
+                    continue
+                resolved_attempts += 1
+                candidate = _resolve_grounding_url(uri)
+        if candidate and is_valid_official_url(candidate):
+            probed = probe_official_page_url(candidate)
+            if probed:
+                return probed
     return ""
 
 
-def _trim_description(text, max_len=DESC_MAX_LEN):
+def _trim_description(text, max_len=DESC_MAX_LEN, hard_fit=False):
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     if len(cleaned) <= max_len:
         return cleaned
     clipped = cleaned[:max_len]
-    cut = clipped.rfind("。")
-    if cut >= DESC_MIN_LEN - 1:
-        return clipped[:cut + 1].strip()
+    for sep in ("。", "！", "？", "!", "?"):
+        cut = clipped.rfind(sep)
+        if cut >= DESC_MIN_LEN - 1:
+            return clipped[:cut + 1].strip()
+    if hard_fit:
+        for sep in ("、", " ", "　", "・", "／", "/"):
+            cut = clipped.rfind(sep)
+            if cut >= DESC_MIN_LEN:
+                return clipped[:cut].strip()
+        return clipped.strip()
+    # 句点で切れない長文はリトライ判定のために元の長さを残す
     return cleaned
 
 
@@ -1883,18 +1939,37 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
         if copy_data.get("official_name"):
             display_name = copy_data["official_name"]
         candidate_official = _http_url(copy_data.get("official_url") or "")
+        rejected_officials = []
         if candidate_official and is_valid_official_url(candidate_official):
-            official_url = candidate_official
+            probed = probe_official_page_url(candidate_official)
+            if probed:
+                official_url = probed
+            else:
+                rejected_officials.append(candidate_official)
         if not official_url:
             source_urls = copy_data.get("source_urls") or []
             for url in source_urls:
-                if is_valid_official_url(url):
-                    official_url = url
+                if not is_valid_official_url(url):
+                    continue
+                probed = probe_official_page_url(url)
+                if probed:
+                    official_url = probed
                     break
-        if not official_url and _http_url(existing_a8):
-            official_url = _http_url(existing_a8)
+                rejected_officials.append(url)
+        if not official_url and _http_url(existing_a8) and is_valid_official_url(existing_a8):
+            probed_existing = probe_official_page_url(existing_a8)
+            if probed_existing:
+                official_url = probed_existing
+            else:
+                rejected_officials.append(existing_a8)
         if official_url:
             print(f"    ✅ 公式URL: {official_url[:70]}")
+        elif rejected_officials:
+            notes.append(
+                "公式URL候補が到達不能（404等）のため採用しません: "
+                + rejected_officials[0][:80]
+            )
+            print(f"    ⚠️ 公式URLを除外（404等）: {rejected_officials[0][:70]}")
 
         description = _trim_description(copy_data.get("safe_desc_ja") or "")
         if description:
@@ -1904,12 +1979,21 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
                 notes.append("禁止語が含まれるため説明文を採用しません: " + ", ".join(banned))
                 description = ""
             elif not (DESC_MIN_LEN <= len(description) <= DESC_MAX_LEN):
-                notes.append(
-                    f"説明文が{len(description)}字のため採用しません"
-                    f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
-                )
-                description = ""
-            else:
+                fitted = _trim_description(description, hard_fit=True)
+                if DESC_MIN_LEN <= len(fitted) <= DESC_MAX_LEN:
+                    notes.append(
+                        f"説明文が{len(description)}字だったため"
+                        f"{len(fitted)}字に切り詰めて採用しました"
+                        f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
+                    )
+                    description = fitted
+                else:
+                    notes.append(
+                        f"説明文が{len(description)}字のため採用しません"
+                        f"（許容範囲は{DESC_MIN_LEN}〜{DESC_MAX_LEN}字）"
+                    )
+                    description = ""
+            if description:
                 print(f"    ✅ 説明文生成 ({len(description)}字): {description[:40]}...")
         if description:
             write_desc = True
