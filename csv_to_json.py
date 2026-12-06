@@ -20,10 +20,49 @@ from pet_utils import (
 # 設定
 DATA_DIR = 'data'  # CSVファイルが格納されているディレクトリ
 PRODUCT_CSV = os.path.join(DATA_DIR, 'products.csv')
+PRODUCTS_AUTO_CSV = os.path.join(DATA_DIR, 'products_auto.csv')
 CAT_CSV = os.path.join(DATA_DIR, 'categories.csv')
 TAG_CSV = os.path.join(DATA_DIR, 'tags.csv')
 RULE_CSV = os.path.join(DATA_DIR, 'rules.csv')
 ALIAS_CSV = os.path.join(DATA_DIR, 'aliases.csv')
+
+APPROVED_AUTO_STATUSES = {
+    'ok', 'publish', 'published', 'approved', '公開', '承認', '〇', '○',
+}
+EXCLUDED_OTHER_CSVS = {
+    'products.csv', 'products_auto.csv', 'jan_list.csv',
+}
+
+
+def is_approved_auto_status(raw_status):
+    val = unicodedata.normalize('NFKC', str(raw_status or '')).strip().lower()
+    return val in APPROVED_AUTO_STATUSES
+
+
+def load_approved_auto_rows(main_jans, auto_csv_path=PRODUCTS_AUTO_CSV):
+    """products_auto.csv から承認済み行のみを読み込む（products.csv に移行済みのJANはスキップ）。"""
+    approved_rows = []
+    pending_count = 0
+    migrated_skip_count = 0
+    if not os.path.exists(auto_csv_path) or os.path.getsize(auto_csv_path) == 0:
+        return approved_rows, pending_count, migrated_skip_count
+
+    with open(auto_csv_path, 'r', encoding='utf-8-sig', errors='replace', newline='') as f:
+        reader = csv.DictReader(f)
+        for i, raw_row in enumerate(reader, start=2):
+            name = (raw_row.get('name') or '').strip()
+            if not name or name.lower() == 'name' or name == '商品名':
+                continue
+            if not is_approved_auto_status(raw_row.get('status')):
+                pending_count += 1
+                continue
+            jan_norm = unicodedata.normalize('NFKC', str(raw_row.get('jan') or '')).strip().replace(' ', '').replace('-', '')
+            if jan_norm and jan_norm != '#' and jan_norm in main_jans:
+                migrated_skip_count += 1
+                continue
+            clean_row = {k: v for k, v in raw_row.items() if k is not None and k != 'status'}
+            approved_rows.append((f"auto:{i}", clean_row))
+    return approved_rows, pending_count, migrated_skip_count
 
 OUTPUT_JSON = 'product_data.json'
 CHUNK_SIZE = 5000  # 1ファイルあたりの最大件数
@@ -502,9 +541,9 @@ def convert(exit_on_error=True):
     # 5. 動的に他の未認識マスターCSVを読み込む
     other_masters_data = {}
     if os.path.exists(DATA_DIR):
-        for filename in os.listdir(DATA_DIR):
+        for filename in sorted(os.listdir(DATA_DIR)):
             # 特定のマスター以外のCSVを自動取得
-            is_other_csv = filename.endswith('.csv') and filename != 'products.csv' and filename not in SPECIFIC_MASTER_CSVS
+            is_other_csv = filename.endswith('.csv') and filename not in EXCLUDED_OTHER_CSVS and filename not in SPECIFIC_MASTER_CSVS
             if is_other_csv:
                 filepath = os.path.join(DATA_DIR, filename)
                 var_name = os.path.splitext(filename)[0]
@@ -524,10 +563,25 @@ def convert(exit_on_error=True):
 
     # データの読み込み
     all_rows_input = []
+    main_jans = set()
     with open(PRODUCT_CSV, 'r', encoding='utf-8-sig', errors='replace', newline='') as f:
         reader = csv.DictReader(f)
         for i, r in enumerate(reader, start=2):
-            all_rows_input.append((i, r))
+            jan_norm = unicodedata.normalize('NFKC', str(r.get('jan') or '')).strip().replace(' ', '').replace('-', '')
+            if jan_norm and jan_norm != '#':
+                main_jans.add(jan_norm)
+            all_rows_input.append((len(all_rows_input), i, r))
+
+    approved_auto_rows, pending_auto_count, migrated_auto_count = load_approved_auto_rows(main_jans, PRODUCTS_AUTO_CSV)
+    if approved_auto_rows or pending_auto_count or migrated_auto_count:
+        print(
+            f"   - products_auto.csv: 承認済み {len(approved_auto_rows)}件を公開対象に追加"
+            f"（確認待ち/非公開 {pending_auto_count}件"
+            + (f"、products.csv移行済みスキップ {migrated_auto_count}件" if migrated_auto_count else "")
+            + "）"
+        )
+    for auto_ln, auto_row in approved_auto_rows:
+        all_rows_input.append((len(all_rows_input), auto_ln, auto_row))
 
     # 並列処理の実行
     print(f"   - {len(all_rows_input)}件を並列処理中...")
@@ -542,12 +596,16 @@ def convert(exit_on_error=True):
     all_name_hits = []
     all_no_cond = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(
-            process_row_task, ln, row, tag_to_cat_index, allowed_tags, name_hit_lookup, alias_rules,
-            tag_display_names, cond_tag_ids, animal_tag_ids, age_tag_ids)
-                   for ln, row in all_rows_input]
-        
-        for future in concurrent.futures.as_completed(futures):
+        future_to_seq = {
+            executor.submit(
+                process_row_task, ln, row, tag_to_cat_index, allowed_tags, name_hit_lookup, alias_rules,
+                tag_display_names, cond_tag_ids, animal_tag_ids, age_tag_ids
+            ): seq_idx
+            for seq_idx, ln, row in all_rows_input
+        }
+
+        for future in concurrent.futures.as_completed(future_to_seq):
+            seq_idx = future_to_seq[future]
             res_row, res_errs, res_warns, res_review, norm_name, ln = future.result()
             validation_errors.extend(res_errs)
             validation_warnings.extend(res_warns)
@@ -556,13 +614,13 @@ def convert(exit_on_error=True):
             all_name_hits.extend(res_review.get("name_hits") or [])
             all_no_cond.extend(res_review.get("no_cond") or [])
             if res_row:
-                processed_results.append((ln, res_row, norm_name))
+                processed_results.append((seq_idx, ln, res_row, norm_name))
 
-    # 全プロセス終了後、行番号で並び替えて元の順序を復元
+    # 全プロセス終了後、元の入力順で並び替えて順序を復元
     processed_results.sort(key=lambda x: x[0])
-    products = [r[1] for r in processed_results]
+    products = [r[2] for r in processed_results]
 
-    for ln, res_row, norm_name in processed_results:
+    for _seq_idx, ln, res_row, norm_name in processed_results:
         # JAN重複チェック (# はスキップ)
         jan_val = str(res_row.get('jan', '#')).strip()
         # 全角を半角に変換し、数字以外を除去

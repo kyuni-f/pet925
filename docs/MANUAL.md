@@ -268,19 +268,21 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 ### GitHub Actions による自動実行フロー
 
-`.github/workflows/auto_discover_publish.yml` がリポジトリへの push（または Actions タブからの手動実行 `workflow_dispatch`）をトリガーに自動で動きます。監視対象パスは `data/theme_list.txt` / `data/products.csv` / `jan_list.csv` / `data/jan_list.csv` です。
+`.github/workflows/auto_discover_publish.yml` がリポジトリへの push（または Actions タブからの手動実行 `workflow_dispatch`）をトリガーに自動で動きます。監視対象パスは `data/theme_list.txt` / `data/products.csv` / `data/products_auto.csv` / `jan_list.csv` / `data/jan_list.csv` です。
 
-- **`data/theme_list.txt` が更新された push**:
-  - `auto_discover.py` を実行して `data/jan_list.csv` を生成
-  - **新規JANが1件以上あるとき**: `auto_collect_all.py data/jan_list.csv` → `csv_to_json.py` を順に実行し、`data/theme_list.txt` を空にして自動コミット＆push
+- **`data/theme_list.txt` が更新された push（下書き収集・未公開）**:
+  - `auto_discover.py` を実行して `data/jan_list.csv` を生成（既存 `data/products.csv` と `data/products_auto.csv` の両方を重複除外）
+  - **新規JANが1件以上あるとき**: `auto_collect_all.py data/jan_list.csv --output data/products_auto.csv --default-status draft` を実行して、**`data/products_auto.csv` の先頭に `status = draft` で保存**し、`data/theme_list.txt` を空にして自動コミット＆push（既存 `data/products.csv` や公開サイトにはまだ反映されません）
   - **新規JANが0件のとき**: `data/theme_list.txt` は消去せず保持（原因確認や再実行をしやすくするため）
-- **`data/products.csv` が更新された push**（`data/theme_list.txt` が未変更のとき）:
-  - `csv_to_json.py` のみ実行して公開用JSON・`data_master.js` を自動コミット＆push
+  - 実行後、`generate_collect_summary.py` が **Actions 画面の先頭（Summary）に詳細レポート**（追加された商品名・容量・JAN・タグ・説明文・公式URL・画像・要確認メモ・該当行リンク・編集画面リンク）を自動表示します。
+- **`data/products_auto.csv` または `data/products.csv` が更新された push（公開反映ビルド）**:
+  - `csv_to_json.py` を実行し、`data/products.csv` の全件 ＋ `data/products_auto.csv` のうち **`status` が `ok`（`publish` / `公開` / `承認` 等も可）の行だけ** を合体して公開用JSON・`data_master.js` を自動コミット＆push（同じJANが `products.csv` へ移行済みなら重複せず `products.csv` を優先）
 
-**完了したかどうかの確認方法（GitHub 画面）**:
-1. リポジトリ上部の **Actions** タブを開く → `auto_discover_publish` と、その直後に走る `pages build and deployment` の両方が **緑のチェックマーク（✅）** になっていれば完了。
-2. `data/theme_list.txt` を開く → **中身が空になっていれば** 1件以上見つかって自動追加済み（テーマが残っている場合は 0件で見つからなかったサイン）。
-3. 公開サイト（`https://kyuni-f.github.io/pet925/`）を再読み込み（スマホなら下に引っ張って更新）すると、追加された商品が検索に出る。
+**確認と公開の手順（GitHub 画面／PC 共通）**:
+1. リポジトリ上部の **Actions** タブを開き、一番上の `auto_discover_publish` を開く → 画面先頭の **Summary** に今回追加された商品の詳細レポートが表示されます。
+2. レポート内の **「`data/products_auto.csv` をこのまま編集して公開する」** リンクを開く（または PC で `data/products_auto.csv` を開く）。
+3. 内容を確認・必要なら修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて保存（GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
+4. 自動で `auto_discover_publish` → `pages build and deployment` が走り、両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
 
 ### Gemini API の呼び出し最適化・安全ガード・課金設定の目安
 

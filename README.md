@@ -28,7 +28,9 @@
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
 - **`auto_collect_all.py`** : JANコードリスト（`jan_list.csv` / `data/jan_list.csv`）から楽天/Yahoo APIで画像と商品名を取り、`products.csv` を更新する。複数商品は最大5件バッチで Gemini（デフォルト `gemini-3.1-flash-lite` 最優先・`GEMINI_MODEL` で上書き可・Google検索連携／上限時は通常モードへフォールバック）に渡し、55〜65字目安（最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法禁止語チェック維持）の説明文とタグ・公式URL候補（モールURLおよび画像・静的アセットURLを除外）を生成する。容量抽出は全角小数・記号直後表記にも対応。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。食い違いと失敗は `collect_review.txt`（Git管理外）
 - **`collect_from_names.py`** : ブランドと商品名（`name_list.csv`）から収集する。楽天 Product Search は1商品につき1回で、その応答の JAN と画像を使う。終わるとブラウザの確認ページが開き、「CSVに反映」で商品名・ブランド・タグ・説明文・容量だけを書き戻す（`npm run collect:names`）。ビルドはしない
-- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 5件」、件数省略時はデフォルト5件）をもとに、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
+- **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 5件」、件数省略時はデフォルト5件）をもとに、Gemini で未登録候補を探索し（`data/products.csv` と `data/products_auto.csv` の両方を重複除外）、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
+- **`data/products_auto.csv`** : GitHub Actions のテーマ自動収集で追加された商品の専用ファイル（先頭列 `status` が `draft` の間は非公開、`ok` に変更して保存すると自動で公開サイトへ反映。既存 `data/products.csv` と分離して確認・編集できる）
+- **`generate_collect_summary.py`** : GitHub Actions 実行結果の Summary 画面に、追加商品の詳細（商品名・容量・JAN・タグ・説明文・公式URL・画像・要確認メモ）と該当行・編集画面リンクを出力する
 - **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py` → `csv_to_json.py` を自動実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持）。`data/products.csv` 更新 push では `csv_to_json.py` のみ実行
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）

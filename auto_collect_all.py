@@ -22,6 +22,7 @@ JANコードリストから全自動で products.csv 行を生成する統合ス
   設定がない場合でも、楽天APIから取得できる情報だけで products.csv は完成します（タグはrules.csvベース）。
 """
 
+import argparse
 import csv
 import os
 import sys
@@ -56,11 +57,13 @@ from pet_utils import (
 # ─────────────────────────────────────────────
 DATA_DIR = 'data'
 PRODUCT_CSV = os.path.join(DATA_DIR, 'products.csv')
+PRODUCTS_AUTO_CSV = os.path.join(DATA_DIR, 'products_auto.csv')
 TAG_CSV = os.path.join(DATA_DIR, 'tags.csv')
 RULE_CSV = os.path.join(DATA_DIR, 'rules.csv')
 IMAGE_SHOP_CSV = os.path.join(DATA_DIR, 'image_shops.csv')
 
 FIELD_NAMES = ['name', 'brand', 'tags', 'desc', 'size', 'jan', 'img', 'amz', 'rak', 'yah', 'a8', 'label', 'promo', 'amz_p', 'rak_p', 'yah_p']
+AUTO_FIELD_NAMES = ['status'] + FIELD_NAMES + ['exclude_tags']
 
 # 既存JANが見つかった場合でも、この項目だけは自動取得結果で上書き更新する
 # （amz/yah/label/promo/size/amz_p/yah_p などの手動編集項目は既存値を保持する）
@@ -2296,10 +2299,28 @@ def fill_images_only(jans, existing_row_index, existing_rows):
     return updated_count
 
 
-def main(jan_list_path, img_only=False):
+def _is_auto_csv_path(path):
+    return os.path.basename(os.path.normpath(path or '')) == os.path.basename(PRODUCTS_AUTO_CSV)
+
+
+def _write_summary_json(path, payload):
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def main(jan_list_path, img_only=False, output_csv=None, default_status=None, summary_json_path=None):
     if not os.path.exists(jan_list_path):
         print(f"エラー: JANコードリスト '{jan_list_path}' が見つかりません。")
         sys.exit(1)
+
+    target_csv = output_csv or PRODUCT_CSV
+    is_auto_output = _is_auto_csv_path(target_csv) or bool(default_status)
+    effective_default_status = (default_status or ('draft' if is_auto_output else '')).strip()
 
     print(f"{'='*60}")
     print("pet925 全自動データ収集スクリプト")
@@ -2318,6 +2339,7 @@ def main(jan_list_path, img_only=False):
     else:
         print(f"⚠️ Gemini API: 未設定（説明文は自動生成されません。商品名のみで行きます）")
     print("🔎 公式情報探索: Gemini Google検索連携を使用")
+    print(f"📝 出力先CSV: {target_csv}" + (f"（新規status: {effective_default_status}）" if effective_default_status else ""))
 
     # 各種データ読み込み
     rules_map = load_rules_map()
@@ -2326,20 +2348,37 @@ def main(jan_list_path, img_only=False):
     print(f"\n📋 タグルール: {len(rules_map)}件")
     print(f"📋 許可タグ: {len(allowed_tags)}件")
 
-    # ── 既存 products.csv 読み込み ──
+    # ── 出力先CSV読み込み ──
     existing_rows = []
     existing_jans = set()
-    fieldnames = FIELD_NAMES
-    if os.path.exists(PRODUCT_CSV) and os.path.getsize(PRODUCT_CSV) > 0:
-        with open(PRODUCT_CSV, 'r', encoding='utf-8-sig', newline='') as f:
+    fieldnames = list(AUTO_FIELD_NAMES) if is_auto_output else list(FIELD_NAMES)
+    if os.path.exists(target_csv) and os.path.getsize(target_csv) > 0:
+        with open(target_csv, 'r', encoding='utf-8-sig', newline='') as f:
             reader = csv.DictReader(f)
-            fieldnames = reader.fieldnames or fieldnames
+            if reader.fieldnames:
+                fieldnames = list(reader.fieldnames)
             for row in reader:
                 jan = normalize_jan(row.get('jan', ''))
                 if jan and jan != '#':
                     existing_jans.add(jan)
                 existing_rows.append(row)
-    print(f"\n📂 既存 products.csv: {len(existing_rows)}行 ({len(existing_jans)}件のJAN)")
+    if is_auto_output and 'status' not in fieldnames:
+        fieldnames = ['status'] + fieldnames
+    print(f"\n📂 既存 {target_csv}: {len(existing_rows)}行 ({len(existing_jans)}件のJAN)")
+
+    # 別ファイル出力時（products_auto.csv 等）は既存 products.csv も参照し、重複収集防止・兄弟画像補完に使う
+    main_product_rows = []
+    main_product_jans = set()
+    if os.path.abspath(target_csv) != os.path.abspath(PRODUCT_CSV) and os.path.exists(PRODUCT_CSV) and os.path.getsize(PRODUCT_CSV) > 0:
+        with open(PRODUCT_CSV, 'r', encoding='utf-8-sig', newline='') as f:
+            for row in csv.DictReader(f):
+                jan = normalize_jan(row.get('jan', ''))
+                if jan and jan != '#':
+                    main_product_jans.add(jan)
+                main_product_rows.append(row)
+        print(f"📂 参照用 {PRODUCT_CSV}: {len(main_product_rows)}行 ({len(main_product_jans)}件のJAN)")
+
+    reference_rows = existing_rows + main_product_rows
 
     # JAN → 既存行 のインデックス（更新用マージに使用）
     existing_row_index = {}
@@ -2365,6 +2404,8 @@ def main(jan_list_path, img_only=False):
                 if jan13 in existing_jans:
                     update_jans.append(jan13)
                     print(f"🔄 更新対象: JAN {jan13}")
+                elif jan13 in main_product_jans:
+                    print(f"⏭️ 既に {PRODUCT_CSV} に登録済みのためスキップ: JAN {jan13}")
                 else:
                     new_jans.append(jan13)
             else:
@@ -2374,6 +2415,17 @@ def main(jan_list_path, img_only=False):
 
     if not all_jans:
         print("\n✅ 処理対象のJANコードはありません。処理を終了します。")
+        _write_summary_json(summary_json_path, {
+            "output_csv": target_csv,
+            "default_status": effective_default_status,
+            "requested_jans": [],
+            "collected": [],
+            "updated": [],
+            "reviews": [],
+            "gemini_calls": get_gemini_call_count(),
+            "gemini_max_calls": GEMINI_MAX_CALLS_PER_RUN,
+            "total_rows_in_output": len(existing_rows),
+        })
         return
 
     print(f"\n{'='*60}")
@@ -2381,15 +2433,22 @@ def main(jan_list_path, img_only=False):
     print(f"{'='*60}")
 
     def write_products_csv(collected_count=0, updated_count=0):
-        existing_rows.sort(key=lambda r: (0, normalize_jan(r.get('jan', '#'))) if r.get('jan', '#') != '#' and r['jan'].isdigit() else (1, r.get('name', '')))
-        with open(PRODUCT_CSV, 'w', encoding='utf-8-sig', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if 'status' not in fieldnames:
+            existing_rows.sort(key=lambda r: (0, normalize_jan(r.get('jan', '#'))) if r.get('jan', '#') != '#' and r['jan'].isdigit() else (1, r.get('name', '')))
+        out_dir = os.path.dirname(os.path.abspath(target_csv))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(target_csv, 'w', encoding='utf-8-sig', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             writer.writeheader()
             writer.writerows(existing_rows)
-        print(f"\n✅ products.csv を更新しました（全{len(existing_rows)}行、新規{collected_count}件・更新{updated_count}件）")
+        print(f"\n✅ {target_csv} を更新しました（全{len(existing_rows)}行、新規{collected_count}件・更新{updated_count}件）")
         print(f"💡 内容を確認するには ODS で開くか、以下のコマンドを実行:")
         print(f"   python3 csv_to_json.py")
-        print(f"💡 手動で微調整したい場合は pet925_master.ods の products シートに貼り付けてください")
+        if 'status' in fieldnames:
+            print(f"💡 公開したい行は先頭の status を 'ok' に変更して保存してください")
+        else:
+            print(f"💡 手動で微調整したい場合は pet925_master.ods の products シートに貼り付けてください")
 
     if img_only:
         print("🖼 画像のみ更新モード（名前・説明・タグは変更しません）")
@@ -2441,7 +2500,7 @@ def main(jan_list_path, img_only=False):
                 print(f"    画像なし → 画像だけフォールバック")
 
             old_img = existing_row_index[jan].get('img') if is_update else None
-            image_url = resolve_better_image(jan, product_name, image_url, existing_rows)
+            image_url = resolve_better_image(jan, product_name, image_url, reference_rows)
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
@@ -2477,7 +2536,7 @@ def main(jan_list_path, img_only=False):
             print(f"  ✅ Item Search API: {product_name[:40]}...")
 
             old_img = existing_row_index[jan].get('img') if is_update else None
-            image_url = resolve_better_image(jan, product_name, image_url, existing_rows, try_item=False, try_yahoo=True)
+            image_url = resolve_better_image(jan, product_name, image_url, reference_rows, try_item=False, try_yahoo=True)
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
@@ -2509,7 +2568,7 @@ def main(jan_list_path, img_only=False):
             print(f"  ✅ Yahoo! Shopping: {product_name[:40]}...")
 
             old_img = existing_row_index[jan].get('img') if is_update else None
-            image_url = resolve_better_image(jan, product_name, image_url, existing_rows, try_item=False, try_yahoo=False)
+            image_url = resolve_better_image(jan, product_name, image_url, reference_rows, try_item=False, try_yahoo=False)
             image_url = pick_better_image(old_img, image_url)
 
             existing = existing_row_index.get(jan) if is_update else None
@@ -2547,10 +2606,12 @@ def main(jan_list_path, img_only=False):
             merged = merge_into_existing(existing_row_index[jan], new_row, fieldnames)
             updated.append(merged)
         else:
+            if 'status' in fieldnames:
+                new_row['status'] = effective_default_status or 'draft'
             collected.append(new_row)
         success_count += 1
 
-    # ── products.csv に追記・更新 ──
+    # ── 出力先CSV に追記・更新 ──
     print(f"\n{'='*60}")
     print(f"完了: {success_count}/{len(all_jans)}件取得成功（新規 {len(collected)}件 / 更新 {len(updated)}件）")
     if GEMINI_API_KEY:
@@ -2560,10 +2621,12 @@ def main(jan_list_path, img_only=False):
         # 新規行を既存行リストに追加
         # （updated の内容は existing_row_index 経由で existing_rows 内のオブジェクトを
         #   直接書き換えているため、既に existing_rows に反映済み）
-        for item in collected:
-            jan = item.get('jan', '')
-            if jan:
-                existing_rows.append(item)
+        new_valid_rows = [item for item in collected if item.get('jan', '')]
+        if 'status' in fieldnames:
+            # status 管理CSV（products_auto.csv等）は新着の確認待ち行を先頭に置く
+            existing_rows[:0] = new_valid_rows
+        else:
+            existing_rows.extend(new_valid_rows)
 
         sibling_filled = apply_sibling_images(existing_rows)
         if sibling_filled:
@@ -2573,6 +2636,18 @@ def main(jan_list_path, img_only=False):
     else:
         print("どのAPIからもデータを取得できませんでした。")
         print("JANコードが正しいか確認してください。")
+
+    _write_summary_json(summary_json_path, {
+        "output_csv": target_csv,
+        "default_status": effective_default_status,
+        "requested_jans": all_jans,
+        "collected": collected,
+        "updated": updated,
+        "reviews": reviews,
+        "gemini_calls": get_gemini_call_count(),
+        "gemini_max_calls": GEMINI_MAX_CALLS_PER_RUN,
+        "total_rows_in_output": len(existing_rows),
+    })
 
     review_lines = []
     if reviews:
@@ -2593,18 +2668,24 @@ def main(jan_list_path, img_only=False):
     print(f"確認リスト: {REVIEW_PATH}")
 
 
+def _parse_cli_args(argv):
+    parser = argparse.ArgumentParser(
+        description="JANコードリストから商品情報を自動収集してCSVを更新します。"
+    )
+    parser.add_argument("jan_list", help="1列目に13桁JANコードを並べたCSVファイル")
+    parser.add_argument("--img-only", action="store_true", help="画像URLのみ更新")
+    parser.add_argument("--output", default=None, help="出力先CSVパス（既定: data/products.csv）")
+    parser.add_argument("--default-status", default=None, help="新規行のstatus値（例: draft）")
+    parser.add_argument("--summary-json", default=None, help="収集サマリーJSONの出力先パス")
+    return parser.parse_args(argv)
+
+
 if __name__ == '__main__':
-    flags = {a for a in sys.argv[1:] if a.startswith('--')}
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    unknown = flags - {'--img-only'}
-    if unknown:
-        print(f"不明なオプション: {' '.join(sorted(unknown))}")
-        sys.exit(1)
-    if not args:
-        print("使用法: python3 auto_collect_all.py [JANリストCSV] [--img-only]")
-        print("")
-        print("JANリストCSVの形式: 1列目に13桁のJANコードを並べたファイル")
-        print("例: python3 auto_collect_all.py jan_list.csv")
-        print("例: python3 auto_collect_all.py jan_list.csv --img-only")
-        sys.exit(1)
-    main(args[0], img_only='--img-only' in flags)
+    cli = _parse_cli_args(sys.argv[1:])
+    main(
+        cli.jan_list,
+        img_only=cli.img_only,
+        output_csv=cli.output,
+        default_status=cli.default_status,
+        summary_json_path=cli.summary_json,
+    )

@@ -5,6 +5,7 @@ on:
     paths:
       - "data/theme_list.txt"
       - "data/products.csv"
+      - "data/products_auto.csv"
       - "jan_list.csv"
       - "data/jan_list.csv"
   workflow_dispatch:
@@ -20,6 +21,7 @@ jobs:
       RAKUTEN_APP_ID: ${{ secrets.RAKUTEN_APP_ID }}
       RAKUTEN_ACCESS_KEY: ${{ secrets.RAKUTEN_ACCESS_KEY }}
       YAHOO_CLIENT_ID: ${{ secrets.YAHOO_CLIENT_ID }}
+      GOOGLE_SHEET_URL: ${{ vars.GOOGLE_SHEET_URL }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,31 +45,54 @@ jobs:
               - "data/theme_list.txt"
             products:
               - "data/products.csv"
+              - "data/products_auto.csv"
 
-      - name: Auto discover from themes
+      - name: Auto discover draft products from themes
         if: steps.changed.outputs.theme == 'true'
         run: |
+          cp data/theme_list.txt /tmp/themes_input.txt || true
           python3 auto_discover.py
           if [ -s data/jan_list.csv ]; then
-            python3 auto_collect_all.py data/jan_list.csv
-            python3 csv_to_json.py
+            python3 auto_collect_all.py data/jan_list.csv \
+              --output data/products_auto.csv \
+              --default-status draft \
+              --summary-json /tmp/collect_summary.json
             : > data/theme_list.txt
           else
             echo "新規JANが0件のため data/theme_list.txt は消去せず保持します。"
           fi
 
-      - name: Build JSON only
-        if: steps.changed.outputs.products == 'true' && steps.changed.outputs.theme != 'true'
+      - name: Build JSON from approved products
+        if: steps.changed.outputs.products == 'true' || (github.event_name == 'workflow_dispatch' && steps.changed.outputs.theme != 'true')
         run: python3 csv_to_json.py
 
       - name: Commit and push generated files
         run: |
-          if git diff --quiet; then
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
             echo "No changes to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore: auto discover and publish data"
+          if [ "${{ steps.changed.outputs.theme }}" = "true" ] && [ "${{ steps.changed.outputs.products }}" != "true" ]; then
+            git commit -m "chore: auto discover draft products"
+          else
+            git commit -m "chore: publish approved product data"
+          fi
           git push
+
+      - name: Write workflow summary
+        if: always()
+        run: |
+          if [ "${{ steps.changed.outputs.theme }}" = "true" ]; then
+            python3 generate_collect_summary.py \
+              --mode theme \
+              --themes-file /tmp/themes_input.txt \
+              --summary-json /tmp/collect_summary.json \
+              >> "$GITHUB_STEP_SUMMARY"
+          else
+            python3 generate_collect_summary.py \
+              --mode publish \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
