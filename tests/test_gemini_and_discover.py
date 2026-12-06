@@ -33,6 +33,7 @@ import auto_collect_all
 import auto_discover
 import csv_to_json
 import generate_collect_summary
+import sync_google_sheet
 import collect_from_names
 import desc_helper
 
@@ -1322,6 +1323,123 @@ class TestProductsAutoSplitAndSummary(unittest.TestCase):
             )
             self.assertIn("商品データ公開ビルドレポート", pub_md)
             self.assertIn("確認待ち（未公開）の商品一覧（全1件）", pub_md)
+
+
+class TestGoogleSheetSync(unittest.TestCase):
+    def test_sync_skips_when_unconfigured_unless_required(self):
+        with patch("sync_google_sheet.get_env_value", return_value=""):
+            self.assertEqual(sync_google_sheet.main(["--mode", "push"]), 0)
+            with self.assertRaises(SystemExit) as ctx:
+                sync_google_sheet.main(["--mode", "pull", "--require-config"])
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_push_to_sheet_preserves_leading_zero_jan_and_strategy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_header = auto_collect_all.AUTO_FIELD_NAMES
+            main_header = auto_collect_all.FIELD_NAMES + ["exclude_tags"]
+
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=auto_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in auto_header} | {
+                    "status": "draft",
+                    "name": "ヒルズ テスト",
+                    "jan": "0052742352909",
+                })
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=main_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in main_header} | {
+                    "name": "既存商品",
+                    "jan": "0064992180348",
+                })
+
+            captured = {}
+
+            class _Resp:
+                status_code = 200
+                text = '{"ok": true}'
+
+                def json(self):
+                    return {"ok": True, "auto_rows": 1, "existing_rows": 1}
+
+            def _fake_post(url, json=None, timeout=None, allow_redirects=None):
+                captured["url"] = url
+                captured["json"] = json
+                return _Resp()
+
+            with patch("sync_google_sheet.requests.post", side_effect=_fake_post):
+                res = sync_google_sheet.push_to_sheet(
+                    webhook_url="https://script.google.com/macros/s/dummy/exec",
+                    sync_token="secret-token",
+                    products_auto_csv=auto_csv,
+                    products_csv=main_csv,
+                    strategy="merge_auto",
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured["json"]["action"], "sync_from_github")
+            self.assertEqual(captured["json"]["token"], "secret-token")
+            self.assertEqual(captured["json"]["strategy"], "merge_auto")
+            jan_idx = captured["json"]["products_auto_header"].index("jan")
+            self.assertEqual(captured["json"]["products_auto_rows"][0][jan_idx], "0052742352909")
+
+    def test_pull_from_sheet_normalizes_and_writes_utf8_bom_csv(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            header = list(auto_collect_all.AUTO_FIELD_NAMES)
+            row_ok = ["ok", "承認済みテスト", "ヒルズ", "cat adult", "説明文テスト", "1.8kg", "0052742352909"] + [""] * (len(header) - 7)
+            row_empty_status = ["", "下書き扱いテスト", "ペットライン", "dog adult", "説明文2", "3kg", "4902162012345"] + [""] * (len(header) - 7)
+
+            class _Resp:
+                status_code = 200
+                text = '{"ok": true}'
+
+                def json(self):
+                    return {"ok": True, "header": header, "rows": [row_ok, row_empty_status, [""] * len(header)]}
+
+            with patch("sync_google_sheet.requests.post", return_value=_Resp()):
+                res = sync_google_sheet.pull_from_sheet(
+                    webhook_url="https://script.google.com/macros/s/dummy/exec",
+                    sync_token="secret-token",
+                    products_auto_csv=auto_csv,
+                )
+
+            self.assertEqual(res["row_count"], 2)
+            with open(auto_csv, "rb") as fb:
+                raw_bytes = fb.read(4)
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["status"], "ok")
+            self.assertEqual(rows[0]["jan"], "0052742352909")
+            self.assertEqual(rows[0]["a8"], "#")
+            self.assertEqual(rows[0]["rak_p"], "0")
+            self.assertEqual(rows[1]["status"], "draft")
+
+    def test_pull_from_sheet_rejects_missing_required_columns(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+
+            class _BadResp:
+                status_code = 200
+                text = '{"ok": true}'
+
+                def json(self):
+                    return {"ok": True, "header": ["name", "brand"], "rows": [["テスト", "ブランド"]]}
+
+            with patch("sync_google_sheet.requests.post", return_value=_BadResp()):
+                with self.assertRaises(ValueError):
+                    sync_google_sheet.pull_from_sheet(
+                        webhook_url="https://script.google.com/macros/s/dummy/exec",
+                        sync_token="secret-token",
+                        products_auto_csv=auto_csv,
+                    )
+            self.assertFalse(os.path.exists(auto_csv))
 
 
 if __name__ == "__main__":
