@@ -81,4 +81,4 @@ GitHub で `kyuni-f/pet925` → **Settings** → **Secrets and variables** → *
    - **PC**: メニュー **`pet925` →「変更をサイト（GitHub）へ反映する」**
    - **スマホ（アプリ）**: **`操作パネル`** タブの「変更をサイト（GitHub）へ反映する」チェックボックスを ON
    - **スマホ（GitHub 画面）**: Actions → **`sync_google_sheet`** → `pull_from_sheet` を実行
-5. 数十秒後、`ok` にした商品だけが自動で公開サイトに反映されます（`draft` や `hold` の行は非公開のまま残ります）。
+5. 数十秒後、`ok` にした商品が自動で **`data/products.csv` へ統合・公開** されます。スプレッドシート側も自動で更新され、処理済みの行は `products_auto` タブから消えて `products_existing` タブ（公開中の全商品）へ移ります（`draft` や `hold` の行はそのまま残ります）。

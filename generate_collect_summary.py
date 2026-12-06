@@ -63,6 +63,7 @@ def build_summary_markdown(
     mode="theme",
     themes=None,
     collect_summary=None,
+    promote_summary=None,
     products_csv=PRODUCT_CSV,
     products_auto_csv=PRODUCTS_AUTO_CSV,
     repo="kyuni-f/pet925",
@@ -72,33 +73,24 @@ def build_summary_markdown(
 ):
     themes = list(themes or [])
     collect_summary = collect_summary or {}
+    promote_summary = promote_summary or {}
 
     main_rows = _load_csv_rows_with_lines(products_csv)
-    main_jans = {
-        normalize_jan(r.get("jan", ""))
-        for _, r in main_rows
-        if normalize_jan(r.get("jan", "")) not in ("", "#")
-    }
-
     auto_rows = _load_csv_rows_with_lines(products_auto_csv)
     auto_line_by_jan = {}
-    approved_auto_rows = []
     pending_auto_rows = []
-    migrated_auto_rows = []
+    unpromoted_ok_rows = []
 
     for line_num, row in auto_rows:
         jan = normalize_jan(row.get("jan", ""))
         if jan and jan != "#":
             auto_line_by_jan[jan] = line_num
         if is_approved_auto_status(row.get("status")):
-            if jan and jan in main_jans:
-                migrated_auto_rows.append((line_num, row))
-            else:
-                approved_auto_rows.append((line_num, row))
+            unpromoted_ok_rows.append((line_num, row))
         else:
             pending_auto_rows.append((line_num, row))
 
-    published_total = len(main_rows) + len(approved_auto_rows)
+    published_total = len(main_rows)
     repo_base = f"https://github.com/{repo}"
     auto_blob_url = f"{repo_base}/blob/{branch}/data/products_auto.csv"
     auto_edit_url = f"{repo_base}/edit/{branch}/data/products_auto.csv"
@@ -106,6 +98,8 @@ def build_summary_markdown(
 
     collected = list(collect_summary.get("collected") or [])
     updated = list(collect_summary.get("updated") or [])
+    promoted = list(promote_summary.get("promoted") or [])
+    skipped_dups = list(promote_summary.get("skipped_duplicates") or [])
     reviews = list(collect_summary.get("reviews") or [])
     reviews_by_jan = {}
     for rev in reviews:
@@ -117,7 +111,7 @@ def build_summary_markdown(
     if mode == "theme":
         lines.append("## テーマ自動収集レポート（下書き保存）")
     else:
-        lines.append("## 商品データ公開ビルドレポート")
+        lines.append("## 商品データ統合・公開レポート")
     lines.append("")
 
     # ── 全体サマリー表 ──
@@ -127,7 +121,7 @@ def build_summary_markdown(
         theme_text = " / ".join(_clean_cell(t) for t in themes) if themes else "（テーマ入力なし）"
         lines.append(f"| 処理したテーマ | {theme_text} |")
         lines.append(
-            f"| 今回の収集結果 | 新規 **{len(collected)}件**（`draft` として保存・まだ非公開）"
+            f"| 今回の収集結果 | 新規 **{len(collected)}件**（`draft` として `products_auto.csv` に保存・まだ非公開）"
             + (f" / 更新 {len(updated)}件" if updated else "")
             + " |"
         )
@@ -136,12 +130,20 @@ def build_summary_markdown(
                 f"| Gemini API 呼び出し | {collect_summary.get('gemini_calls', 0)} / "
                 f"{collect_summary.get('gemini_max_calls')}回 |"
             )
+    else:
+        if promoted or skipped_dups:
+            lines.append(
+                f"| `products.csv` へ今回統合・公開 | **{len(promoted)}件**"
+                + (f"（重複スキップ {len(skipped_dups)}件）" if skipped_dups else "")
+                + " |"
+            )
     lines.append(
-        f"| 確認待ち（`data/products_auto.csv` の未公開行） | **{len(pending_auto_rows)}件** |"
+        f"| 確認待ち（`data/products_auto.csv` の残り） | **{len(pending_auto_rows)}件**"
+        + (f"（未統合 `ok` {len(unpromoted_ok_rows)}件）" if unpromoted_ok_rows else "")
+        + " |"
     )
     lines.append(
-        f"| 公開中の商品総数 | **{published_total}件**"
-        f"（既存 `products.csv`: {len(main_rows)}件 + 自動収集から承認公開: {len(approved_auto_rows)}件） |"
+        f"| 公開中の商品総数（`data/products.csv`） | **{published_total}件** |"
     )
     lines.append("")
 
@@ -151,13 +153,13 @@ def build_summary_markdown(
     lines.append(f"- [data/products_auto.csv をこのまま編集して公開する]({auto_edit_url})")
     if sheet_url:
         lines.append(f"- [Google スプレッドシートで開く]({sheet_url})")
-    lines.append(f"- [既存データ data/products.csv を見る]({main_blob_url})")
+    lines.append(f"- [公開原本 data/products.csv を見る]({main_blob_url})")
     if site_url:
         lines.append(f"- [公開サイトを開く]({site_url})")
     lines.append("")
 
     if mode == "theme":
-        lines.append("> **公開の手順**: 新しく収集された商品は `status = draft` のため、まだ公開サイトには表示されません。上の「このまま編集して公開する」から内容を確認・修正し、公開したい行の先頭 `draft` を **`ok`** に変えて **Commit changes** すると自動でサイトに反映されます。")
+        lines.append("> **公開の手順**: 新しく収集された商品は `status = draft` のため、まだ公開サイトには表示されません。上のリンク（または Google スプレッドシート）から内容を確認・修正し、公開したい行の先頭 `draft` を **`ok`** に変えて反映すると、自動で **`data/products.csv` へ統合・公開**され、`products_auto.csv` から移動します。")
         lines.append("")
 
         # ── 今回追加された商品詳細 ──
@@ -209,6 +211,23 @@ def build_summary_markdown(
             lines.append("### 今回追加された商品")
             lines.append("新規JANが0件だったため追加はありません（`data/theme_list.txt` はそのまま残しています）。")
             lines.append("")
+    elif promoted:
+        lines.append(f"### 今回 `data/products.csv` へ統合・公開した商品（{len(promoted)}件）")
+        lines.append("")
+        lines.append("| # | 商品名 | ブランド | 容量 | JAN | タグ | 公式URL |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for idx, item in enumerate(promoted, start=1):
+            name = _clean_cell(item.get("name", ""))
+            brand = _clean_cell(item.get("brand", ""))
+            size = _clean_cell(item.get("size", ""))
+            jan = _clean_cell(item.get("jan", ""))
+            tags = _clean_cell(item.get("tags", ""))
+            a8 = str(item.get("a8") or "").strip()
+            a8_cell = f"[公式]({a8})" if _is_http_url(a8) else "-"
+            lines.append(
+                f"| {idx} | {name} | {brand} | {size} | `{jan}` | `{tags}` | {a8_cell} |"
+            )
+        lines.append("")
 
     # ── 現在の確認待ち一覧 ──
     if pending_auto_rows:
@@ -246,6 +265,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("theme", "publish"), default="theme")
     parser.add_argument("--themes-file", default="")
     parser.add_argument("--summary-json", default="")
+    parser.add_argument("--promote-json", default="")
     parser.add_argument("--products-csv", default=PRODUCT_CSV)
     parser.add_argument("--products-auto-csv", default=PRODUCTS_AUTO_CSV)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "kyuni-f/pet925")
@@ -258,6 +278,7 @@ def main(argv=None):
         mode=args.mode,
         themes=_load_themes_file(args.themes_file),
         collect_summary=_load_summary_json(args.summary_json),
+        promote_summary=_load_summary_json(args.promote_json),
         products_csv=args.products_csv,
         products_auto_csv=args.products_auto_csv,
         repo=args.repo,

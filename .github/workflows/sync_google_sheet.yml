@@ -36,10 +36,11 @@ jobs:
       - name: Ensure requests
         run: python -m pip install --upgrade pip requests
 
-      - name: Pull products_auto.csv from Google Sheets and build
+      - name: Pull products_auto.csv from Google Sheets, promote ok rows, and build
         if: inputs.direction == 'pull_from_sheet'
         run: |
           python3 sync_google_sheet.py --mode pull --require-config
+          python3 promote_approved_products.py --summary-json /tmp/promote_summary.json
           python3 csv_to_json.py
 
       - name: Push latest CSVs to Google Sheets
@@ -56,11 +57,19 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/products_auto.csv product_data*.json data_master.js
-          git commit -m "chore: sync products_auto.csv from Google Sheets and publish"
+          git add data/products.csv data/products_auto.csv product_data*.json data_master.js
+          git commit -m "chore: promote approved products from Google Sheets and publish"
           git push
+
+      - name: Refresh Google Sheets after promotion
+        if: inputs.direction == 'pull_from_sheet'
+        run: |
+          python3 sync_google_sheet.py --mode push --sync-strategy replace_auto
 
       - name: Write workflow summary
         if: always()
         run: |
-          python3 generate_collect_summary.py --mode publish >> "$GITHUB_STEP_SUMMARY"
+          python3 generate_collect_summary.py \
+            --mode publish \
+            --promote-json /tmp/promote_summary.json \
+            >> "$GITHUB_STEP_SUMMARY"
