@@ -4,8 +4,11 @@ Gemini API 安全ガード・404スキップ・429高速切替・説明文文字
 外部APIには一切アクセスせず、すべてモックで検証する。
 """
 
+import csv
+import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -28,6 +31,8 @@ except ModuleNotFoundError:
 
 import auto_collect_all
 import auto_discover
+import csv_to_json
+import generate_collect_summary
 import collect_from_names
 import desc_helper
 
@@ -1157,6 +1162,166 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
         )
         self.assertIsNotNone(page)
         self.assertEqual(page["url"], "https://www.npf.co.jp/products/cat-food.html")
+
+
+class TestProductsAutoSplitAndSummary(unittest.TestCase):
+    def test_is_approved_auto_status(self):
+        for val in ("ok", "OK", " ＯＫ ", "publish", "published", "approved", "公開", "承認", "○", "〇"):
+            with self.subTest(approved=val):
+                self.assertTrue(csv_to_json.is_approved_auto_status(val))
+        for val in ("", "draft", "DRAFT", "hold", "skip", "下書き", "保留", "#"):
+            with self.subTest(rejected=val):
+                self.assertFalse(csv_to_json.is_approved_auto_status(val))
+
+    def test_load_approved_auto_rows_filters_draft_and_migrated_jans(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            header = auto_collect_all.AUTO_FIELD_NAMES
+            rows = [
+                {f: "#" for f in header} | {"status": "draft", "name": "下書き商品", "jan": "4900000000101"},
+                {f: "#" for f in header} | {"status": "ok", "name": "公開承認商品", "jan": "4900000000102"},
+                {f: "#" for f in header} | {"status": "ok", "name": "既存へ移行済み商品", "jan": "4900000000103"},
+                {f: "#" for f in header} | {"status": "hold", "name": "保留商品", "jan": "4900000000104"},
+            ]
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=header)
+                w.writeheader()
+                w.writerows(rows)
+
+            approved, pending, migrated = csv_to_json.load_approved_auto_rows(
+                main_jans={"4900000000103"},
+                auto_csv_path=auto_csv,
+            )
+            self.assertEqual(len(approved), 1)
+            self.assertEqual(approved[0][0], "auto:3")
+            self.assertEqual(approved[0][1]["name"], "公開承認商品")
+            self.assertNotIn("status", approved[0][1])
+            self.assertEqual(pending, 2)
+            self.assertEqual(migrated, 1)
+
+    def test_auto_discover_loads_existing_from_both_main_and_auto_csv(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["name", "jan"])
+                w.writeheader()
+                w.writerow({"name": "既存フードA", "jan": "4900000000201"})
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["status", "name", "jan"])
+                w.writeheader()
+                w.writerow({"status": "draft", "name": "自動収集下書きB", "jan": "4900000000202"})
+
+            with patch.object(auto_discover, "PRODUCT_CSV", main_csv), \
+                 patch.object(auto_discover, "PRODUCTS_AUTO_CSV", auto_csv):
+                jans, names = auto_discover.load_existing_products()
+
+            self.assertEqual(jans, {"4900000000201", "4900000000202"})
+            self.assertIn(auto_discover.normalize_text("既存フードA"), names)
+            self.assertIn(auto_discover.normalize_text("自動収集下書きB"), names)
+
+    def test_auto_collect_all_writes_draft_rows_to_top_of_auto_csv_and_summary_json(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            jan_csv = os.path.join(tmpdir, "jan_list.csv")
+            summary_json = os.path.join(tmpdir, "summary.json")
+            review_txt = os.path.join(tmpdir, "review.txt")
+
+            main_header = auto_collect_all.FIELD_NAMES + ["exclude_tags"]
+            auto_header = auto_collect_all.AUTO_FIELD_NAMES
+
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=main_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in main_header} | {"name": "既存商品", "jan": "4900000000301"})
+
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=auto_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in auto_header} | {"status": "ok", "name": "過去承認済み", "jan": "4900000000302"})
+
+            with open(jan_csv, "w", encoding="utf-8", newline="") as f:
+                f.write("4900000000301\n4900000000303\n")
+
+            fake_prod = {
+                "name": "ドクターズケア 犬用 ハートケア 3kg",
+                "makerName": "ペットライン",
+                "description": "心臓の健康維持に配慮した療法食",
+                "catalogPrice": 6200,
+                "image": "https://r.r10s.jp/example/heart.jpg",
+            }
+            fake_copy = {
+                "4900000000303": {
+                    "name": "ドクターズケア 犬用 ハートケア",
+                    "size": "3kg",
+                    "desc": "心臓の健康維持に配慮し、ナトリウム量を調整した犬用食事療法食です。毎日の食事管理をサポートします。",
+                    "tags": "dog adult diet",
+                    "official_url": "https://www.petline.co.jp/drs/care/e4200/",
+                    "write_desc": True,
+                    "write_tags": True,
+                    "notes": ["サンプル要確認メモ"],
+                }
+            }
+
+            with patch.object(auto_collect_all, "PRODUCT_CSV", main_csv), \
+                 patch.object(auto_collect_all, "REVIEW_PATH", review_txt), \
+                 patch.object(auto_collect_all, "RAKUTEN_APP_ID", "dummy-id"), \
+                 patch.object(auto_collect_all, "RAKUTEN_ACCESS_KEY", "dummy-key"), \
+                 patch.object(auto_collect_all, "GEMINI_API_KEY", "dummy-gemini"), \
+                 patch("auto_collect_all.fetch_product_search_v2", return_value=fake_prod), \
+                 patch("auto_collect_all.resolve_better_image", side_effect=lambda _j, _n, img, *_a, **_kw: img), \
+                 patch("auto_collect_all.resolve_product_copies_batch", return_value=fake_copy), \
+                 patch("auto_collect_all.time.sleep"):
+                auto_collect_all.main(
+                    jan_csv,
+                    output_csv=auto_csv,
+                    default_status="draft",
+                    summary_json_path=summary_json,
+                )
+
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            # 新着の draft 行が先頭（2行目）、既存の ok 行がその下、既存 products.csv の JAN はスキップ
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["status"], "draft")
+            self.assertEqual(rows[0]["jan"], "4900000000303")
+            self.assertEqual(rows[0]["size"], "3kg")
+            self.assertEqual(rows[0]["a8"], "https://www.petline.co.jp/drs/care/e4200/")
+            self.assertEqual(rows[1]["status"], "ok")
+            self.assertEqual(rows[1]["jan"], "4900000000302")
+
+            with open(summary_json, "r", encoding="utf-8") as f:
+                summary = json.load(f)
+            self.assertEqual(len(summary["collected"]), 1)
+            self.assertEqual(summary["collected"][0]["jan"], "4900000000303")
+
+            # サマリーMarkdown生成も合わせて検証
+            md = generate_collect_summary.build_summary_markdown(
+                mode="theme",
+                themes=["犬 心臓 フード 2件"],
+                collect_summary=summary,
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+                repo="kyuni-f/pet925",
+                branch="main",
+                site_url="https://kyuni-f.github.io/pet925/",
+                sheet_url="https://docs.google.com/spreadsheets/d/example",
+            )
+            self.assertIn("テーマ自動収集レポート（下書き保存）", md)
+            self.assertIn("ドクターズケア 犬用 ハートケア", md)
+            self.assertIn("https://github.com/kyuni-f/pet925/blob/main/data/products_auto.csv#L2", md)
+            self.assertIn("https://github.com/kyuni-f/pet925/edit/main/data/products_auto.csv", md)
+            self.assertIn("https://docs.google.com/spreadsheets/d/example", md)
+            self.assertIn("公開中の商品総数 | **2件**", md)
+
+            pub_md = generate_collect_summary.build_summary_markdown(
+                mode="publish",
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+            )
+            self.assertIn("商品データ公開ビルドレポート", pub_md)
+            self.assertIn("確認待ち（未公開）の商品一覧（全1件）", pub_md)
 
 
 if __name__ == "__main__":

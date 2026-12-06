@@ -45,6 +45,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 THEME_LIST = os.path.join(DATA_DIR, "theme_list.txt")
 PRODUCT_CSV = os.path.join(DATA_DIR, "products.csv")
+PRODUCTS_AUTO_CSV = os.path.join(DATA_DIR, "products_auto.csv")
 JAN_LIST = os.path.join(DATA_DIR, "jan_list.csv")
 DEFAULT_THEME_LIMIT = 5
 MAX_THEME_LIMIT = 20
@@ -87,13 +88,16 @@ def load_themes(path):
 def load_existing_products():
     existing_jans = set()
     existing_names = set()
-    for row in load_dict_rows(PRODUCT_CSV):
-        jan = normalize_jan(row.get("jan", ""))
-        if jan.isdigit() and len(jan) == 13:
-            existing_jans.add(jan)
-        name = normalize_text(row.get("name", ""))
-        if name:
-            existing_names.add(name)
+    for csv_path in (PRODUCT_CSV, PRODUCTS_AUTO_CSV):
+        if not os.path.exists(csv_path):
+            continue
+        for row in load_dict_rows(csv_path):
+            jan = normalize_jan(row.get("jan", ""))
+            if jan.isdigit() and len(jan) == 13:
+                existing_jans.add(jan)
+            name = normalize_text(row.get("name", ""))
+            if name:
+                existing_names.add(name)
     return existing_jans, existing_names
 
 

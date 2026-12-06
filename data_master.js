@@ -1,4 +1,4 @@
-const siteVersion = '20261205054446';
+const siteVersion = '20261206050444';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
@@ -153,51 +153,6 @@ const searchAliases = [
     }
 ];
 const FORMSPREE_FORM_ID = "";
-const popular_searches = [
-    {
-        "word": "心臓"
-    },
-    {
-        "word": "納豆菌"
-    },
-    {
-        "word": "メディコート"
-    },
-    {
-        "word": "涙やけ"
-    },
-    {
-        "word": "アレルギー"
-    },
-    {
-        "word": "グレインフリー"
-    },
-    {
-        "word": "シニア"
-    }
-];
-const image_shops = [
-    {
-        "shop": "higopet"
-    },
-    {
-        "shop": "mapet"
-    },
-    {
-        "shop": "chanet"
-    },
-    {
-        "shop": "peaceone"
-    },
-    {
-        "shop": "auc-sakurasow"
-    }
-];
-const jan_list = [
-    {
-        "4987817611062": "4902418001777"
-    }
-];
 const comments = [
     {
         "category": "animal",
@@ -310,6 +265,23 @@ const comments = [
         "comment": "ワンちゃん・ネコちゃんのシニア期。関節・歯・体重・食べむらなど、いくつか重なることが多く、食事を見直したいと悩む飼い主様はとても多いです。\n\n🔍 シニアが気になるときのフード選びのポイント\n・噛む力：粒の大きさや硬さも見てみる\n・気になるポイントにあわせる：関節や体重の表記があるかも確認してみる\n・食欲の低下：匂いの工夫やふやかしも候補になります\n・犬と猫の違い：ワンちゃんとネコちゃんで、気になりやすいポイントが少し違うこともあります\n\n⚠️ 注意点\n「シニアだからこれを食べれば安心」という一択にはしていません。持病がある子は、獣医師さんの指示が最優先です。様子が明らかに変なときは、フード選びより先に病院へ相談してみてくださいね。年齢のタグからも候補を絞れます。\n\n当サイト（pet925）では、「シニアなら必ずこのフード」としてではなく、年齢や気になるポイントにあわせて候補を探す案内をしています。愛犬・愛猫にぴったりのフードが見つかるお手伝いができれば幸いです。\n（※下の一覧は人気順ではありません）"
     }
 ];
+const image_shops = [
+    {
+        "shop": "higopet"
+    },
+    {
+        "shop": "mapet"
+    },
+    {
+        "shop": "chanet"
+    },
+    {
+        "shop": "peaceone"
+    },
+    {
+        "shop": "auc-sakurasow"
+    }
+];
 const keyword_chips = [
     {
         "keyword": "超小型"
@@ -337,5 +309,28 @@ const keyword_chips = [
     },
     {
         "keyword": "玄米"
+    }
+];
+const popular_searches = [
+    {
+        "word": "心臓"
+    },
+    {
+        "word": "納豆菌"
+    },
+    {
+        "word": "メディコート"
+    },
+    {
+        "word": "涙やけ"
+    },
+    {
+        "word": "アレルギー"
+    },
+    {
+        "word": "グレインフリー"
+    },
+    {
+        "word": "シニア"
     }
 ];
