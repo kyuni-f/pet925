@@ -275,14 +275,15 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
   - **新規JANが1件以上あるとき**: `auto_collect_all.py data/jan_list.csv --output data/products_auto.csv --default-status draft` を実行して、**`data/products_auto.csv` の先頭に `status = draft` で保存**し、`data/theme_list.txt` を空にして自動コミット＆push（既存 `data/products.csv` や公開サイトにはまだ反映されません）
   - **新規JANが0件のとき**: `data/theme_list.txt` は消去せず保持（原因確認や再実行をしやすくするため）
   - 実行後、`generate_collect_summary.py` が **Actions 画面の先頭（Summary）に詳細レポート**（追加された商品名・容量・JAN・タグ・説明文・公式URL・画像・要確認メモ・該当行リンク・編集画面リンク）を自動表示します。
-- **`data/products_auto.csv` または `data/products.csv` が更新された push（公開反映ビルド）**:
-  - `csv_to_json.py` を実行し、`data/products.csv` の全件 ＋ `data/products_auto.csv` のうち **`status` が `ok`（`publish` / `公開` / `承認` 等も可）の行だけ** を合体して公開用JSON・`data_master.js` を自動コミット＆push（同じJANが `products.csv` へ移行済みなら重複せず `products.csv` を優先）
+- **`data/products_auto.csv` または `data/products.csv` が更新された push（自動統合・公開ビルド）**:
+  - `promote_approved_products.py` を実行し、`data/products_auto.csv` のうち **`status` が `ok`（`publish` / `公開` / `承認` 等も可）の行だけを `data/products.csv` へ自動統合（引っ越し＆JAN順ソート）** し、`products_auto.csv` から削除して確認待ち専用に保つ（同じJANが既に `products.csv` にあれば既存側を保護して重複スキップ）
+  - 続けて `csv_to_json.py` を実行し、1本化された `data/products.csv` から公開用JSON・`data_master.js` を自動コミット＆push（Google スプレッドシート連携が設定されていれば自動でシート側も最新化）
 
-**確認と公開の手順（GitHub 画面／PC 共通）**:
+**確認と公開の手順（GitHub 画面／Google スプレッドシート／PC 共通）**:
 1. リポジトリ上部の **Actions** タブを開き、一番上の `auto_discover_publish` を開く → 画面先頭の **Summary** に今回追加された商品の詳細レポートが表示されます。
-2. レポート内の **「`data/products_auto.csv` をこのまま編集して公開する」** リンクを開く（または PC で `data/products_auto.csv` を開く）。
-3. 内容を確認・必要なら修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて保存（GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
-4. 自動で `auto_discover_publish` → `pages build and deployment` が走り、両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
+2. レポート内の **「Google スプレッドシートで開く」** または **「`data/products_auto.csv` をこのまま編集して公開する」** リンクを開く（PC で `data/products_auto.csv` を開いても可）。
+3. 内容を確認・必要なら修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて反映（スプレッドシートならメニュー／操作パネル、GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
+4. 自動で `ok` 行が `data/products.csv` へ統合・公開され、`products_auto.csv` からは消えて確認待ちだけが残ります。`auto_discover_publish` と `pages build and deployment` が両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
 
 **Google スプレッドシート連携（PC・スマホアプリで編集したい場合）**:
 - `sync_google_sheet.py` と `scripts/google_apps_script.gs` を使うと、Google スプレッドシート上で `products_auto`（自動収集・編集用）と `products_existing`（既存閲覧用）を分けて確認・編集し、そのままサイトへ公開できます。初期設定手順は `docs/GOOGLE_SHEETS_SETUP.md` を参照してください。

@@ -6,6 +6,7 @@
     "start": "python3 csv_to_json.py --watch",
     "test": "jest",
     "build": "python3 csv_to_json.py",
+    "promote": "python3 promote_approved_products.py && python3 csv_to_json.py",
     "collect": "python3 auto_collect_all.py",
     "collect:all": "python3 auto_collect_all.py jan_list.csv && python3 csv_to_json.py",
     "collect:img": "python3 auto_collect_all.py jan_list.csv --img-only",

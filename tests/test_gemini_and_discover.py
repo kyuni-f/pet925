@@ -33,6 +33,7 @@ import auto_collect_all
 import auto_discover
 import csv_to_json
 import generate_collect_summary
+import promote_approved_products
 import sync_google_sheet
 import collect_from_names
 import desc_helper
@@ -1314,15 +1315,71 @@ class TestProductsAutoSplitAndSummary(unittest.TestCase):
             self.assertIn("https://github.com/kyuni-f/pet925/blob/main/data/products_auto.csv#L2", md)
             self.assertIn("https://github.com/kyuni-f/pet925/edit/main/data/products_auto.csv", md)
             self.assertIn("https://docs.google.com/spreadsheets/d/example", md)
-            self.assertIn("公開中の商品総数 | **2件**", md)
+            self.assertIn("公開中の商品総数（`data/products.csv`） | **1件**", md)
 
-            pub_md = generate_collect_summary.build_summary_markdown(
-                mode="publish",
+            promo = promote_approved_products.promote_approved_products(
                 products_csv=main_csv,
                 products_auto_csv=auto_csv,
             )
-            self.assertIn("商品データ公開ビルドレポート", pub_md)
+            self.assertEqual(len(promo["promoted"]), 1)
+            self.assertEqual(promo["promoted"][0]["jan"], "4900000000302")
+            self.assertEqual(promo["remaining_pending"], 1)
+            self.assertEqual(promo["total_main_products"], 2)
+
+            with open(main_csv, "r", encoding="utf-8-sig", newline="") as f:
+                main_after = list(csv.DictReader(f))
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                auto_after = list(csv.DictReader(f))
+            self.assertEqual([r["jan"] for r in main_after], ["4900000000301", "4900000000302"])
+            self.assertEqual([r["jan"] for r in auto_after], ["4900000000303"])
+            self.assertEqual(auto_after[0]["status"], "draft")
+
+            pub_md = generate_collect_summary.build_summary_markdown(
+                mode="publish",
+                promote_summary=promo,
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+            )
+            self.assertIn("商品データ統合・公開レポート", pub_md)
+            self.assertIn("今回 `data/products.csv` へ統合・公開した商品（1件）", pub_md)
+            self.assertIn("過去承認済み", pub_md)
+            self.assertIn("公開中の商品総数（`data/products.csv`） | **2件**", pub_md)
             self.assertIn("確認待ち（未公開）の商品一覧（全1件）", pub_md)
+
+    def test_promote_approved_skips_duplicate_jan_and_preserves_main_row(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            main_header = auto_collect_all.FIELD_NAMES + ["exclude_tags"]
+            auto_header = auto_collect_all.AUTO_FIELD_NAMES
+
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=main_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in main_header} | {"name": "既存オリジナル", "jan": "0052742352909"})
+
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=auto_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in auto_header} | {"status": "ok", "name": "重複テスト", "jan": "0052742352909"})
+                w.writerow({k: "#" for k in auto_header} | {"status": "hold", "name": "保留テスト", "jan": "4900000000999"})
+
+            res = promote_approved_products.promote_approved_products(
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+            )
+            self.assertEqual(len(res["promoted"]), 0)
+            self.assertEqual(len(res["skipped_duplicates"]), 1)
+            self.assertEqual(res["remaining_pending"], 1)
+
+            with open(main_csv, "r", encoding="utf-8-sig", newline="") as f:
+                main_rows = list(csv.DictReader(f))
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                auto_rows = list(csv.DictReader(f))
+            self.assertEqual(len(main_rows), 1)
+            self.assertEqual(main_rows[0]["name"], "既存オリジナル")
+            self.assertEqual(len(auto_rows), 1)
+            self.assertEqual(auto_rows[0]["status"], "hold")
 
 
 class TestGoogleSheetSync(unittest.TestCase):

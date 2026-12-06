@@ -561,7 +561,7 @@ def convert(exit_on_error=True):
         print(f"エラー: {PRODUCT_CSV} が見つかりません。")
         return
 
-    # データの読み込み
+    # データの読み込み（公開データの原本は data/products.csv のみ）
     all_rows_input = []
     main_jans = set()
     with open(PRODUCT_CSV, 'r', encoding='utf-8-sig', errors='replace', newline='') as f:
@@ -572,16 +572,15 @@ def convert(exit_on_error=True):
                 main_jans.add(jan_norm)
             all_rows_input.append((len(all_rows_input), i, r))
 
-    approved_auto_rows, pending_auto_count, migrated_auto_count = load_approved_auto_rows(main_jans, PRODUCTS_AUTO_CSV)
-    if approved_auto_rows or pending_auto_count or migrated_auto_count:
+    unpromoted_ok_rows, pending_auto_count, _migrated_auto_count = load_approved_auto_rows(main_jans, PRODUCTS_AUTO_CSV)
+    if unpromoted_ok_rows or pending_auto_count:
         print(
-            f"   - products_auto.csv: 承認済み {len(approved_auto_rows)}件を公開対象に追加"
-            f"（確認待ち/非公開 {pending_auto_count}件"
-            + (f"、products.csv移行済みスキップ {migrated_auto_count}件" if migrated_auto_count else "")
-            + "）"
+            f"   - products_auto.csv（確認待ち受け皿）: 確認待ち {pending_auto_count}件"
+            + (
+                f" / 未統合の承認済み行 {len(unpromoted_ok_rows)}件（統合するには python3 promote_approved_products.py を実行）"
+                if unpromoted_ok_rows else ""
+            )
         )
-    for auto_ln, auto_row in approved_auto_rows:
-        all_rows_input.append((len(all_rows_input), auto_ln, auto_row))
 
     # 並列処理の実行
     print(f"   - {len(all_rows_input)}件を並列処理中...")

@@ -64,9 +64,11 @@ jobs:
             echo "新規JANが0件のため data/theme_list.txt は消去せず保持します。"
           fi
 
-      - name: Build JSON from approved products
+      - name: Promote approved products and build JSON
         if: steps.changed.outputs.products == 'true' || (github.event_name == 'workflow_dispatch' && steps.changed.outputs.theme != 'true')
-        run: python3 csv_to_json.py
+        run: |
+          python3 promote_approved_products.py --summary-json /tmp/promote_summary.json
+          python3 csv_to_json.py
 
       - name: Commit and push generated files
         run: |
@@ -104,5 +106,6 @@ jobs:
           else
             python3 generate_collect_summary.py \
               --mode publish \
+              --promote-json /tmp/promote_summary.json \
               >> "$GITHUB_STEP_SUMMARY"
           fi

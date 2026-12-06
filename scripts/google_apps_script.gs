@@ -174,7 +174,7 @@ function pushAutoToGitHub_(silent) {
 
   if (!silent) {
     SpreadsheetApp.getUi().alert(
-      msg + '。\n数十秒後に公開サイトへ自動反映されます。'
+      msg + '。\n数十秒後に ok 行が自動で products.csv へ統合・公開され、products_auto から移動します。'
     );
   }
   return msg;
