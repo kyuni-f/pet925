@@ -284,6 +284,9 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 3. 内容を確認・必要なら修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて保存（GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
 4. 自動で `auto_discover_publish` → `pages build and deployment` が走り、両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
 
+**Google スプレッドシート連携（PC・スマホアプリで編集したい場合）**:
+- `sync_google_sheet.py` と `scripts/google_apps_script.gs` を使うと、Google スプレッドシート上で `products_auto`（自動収集・編集用）と `products_existing`（既存閲覧用）を分けて確認・編集し、そのままサイトへ公開できます。初期設定手順は `docs/GOOGLE_SHEETS_SETUP.md` を参照してください。
+
 ### Gemini API の呼び出し最適化・安全ガード・課金設定の目安
 
 API のクォータ消費と想定外課金を抑えるため、コード側に次の最適化・ガードを組み込んでいます。
