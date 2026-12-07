@@ -1,0 +1,35 @@
+{
+  "created_at": "2026-12-07T04:55:47Z",
+  "run_id": "47752518950",
+  "run_url": "https://github.com/kyuni-f/pet925/actions/runs/47752518950",
+  "themes": [
+    "猫　腎臓　フード　3件"
+  ],
+  "jans": [
+    "9003579000694",
+    "0052742016665",
+    "4902418000480"
+  ],
+  "items": [
+    {
+      "jan": "9003579000694",
+      "name": "ロイヤルカナン 猫用 腎臓サポート フィッシュテイスト ウェット パウチ",
+      "status": "draft",
+      "kind": "collected"
+    },
+    {
+      "jan": "0052742016665",
+      "name": "ヒルズ プリスクリプション・ダイエット 猫用 k/d ツナ＆野菜入り シチュー",
+      "status": "draft",
+      "kind": "collected"
+    },
+    {
+      "jan": "4902418000480",
+      "name": "ドクターズケア 猫用 キドニーケア チキンテイスト",
+      "status": "draft",
+      "kind": "collected"
+    }
+  ],
+  "collected_count": 3,
+  "updated_count": 0
+}
