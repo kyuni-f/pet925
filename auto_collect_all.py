@@ -807,29 +807,6 @@ _OFFICIAL_URL_NOT_FOUND_MARKERS = (
 )
 
 
-def _response_text_prefix(resp, limit=12000):
-    try:
-        raw = getattr(resp, "content", None)
-        if raw is None and hasattr(resp, "iter_content"):
-            chunks = []
-            size = 0
-            for chunk in resp.iter_content(1024):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                size += len(chunk)
-                if size >= limit:
-                    break
-            raw = b"".join(chunks)
-        if isinstance(raw, bytes):
-            return raw[:limit].decode("utf-8", "replace")
-        if isinstance(raw, str):
-            return raw[:limit]
-    except Exception:
-        return ""
-    return ""
-
-
 def _body_looks_like_not_found(text):
     sample = (text or "").lower()
     if not sample:
@@ -859,7 +836,7 @@ def _classify_official_fetch(status, final_url, content_type, body):
 
 
 def _fetch_official_with_urllib(url, timeout, user_agent):
-    """requests が遮断されたとき、標準ライブラリでもう一度開く。"""
+    """公式ページの生死確認は、標準ライブラリで開く。"""
     req = urllib.request.Request(
         url,
         headers={"User-Agent": user_agent, "Accept": "text/html"},
@@ -887,7 +864,8 @@ def _fetch_official_with_urllib(url, timeout, user_agent):
 def probe_official_page_url(url, timeout=8):
     """
     公式ページとして到達可能なURLなら最終URLを返す。
-    404/410 と不存在ページは不採用。requests が 403 でも、別経路で 200 なら採用し、404 なら不採用。
+    ページの生死は Python 標準ライブラリで確認する。404/410 と不存在ページは不採用。
+    403 だけの応答はページがある証拠にしない。
     """
     clean = _http_url(url)
     if not clean or not is_valid_official_url(clean):
@@ -899,37 +877,14 @@ def probe_official_page_url(url, timeout=8):
     )
     saw_block = False
     for user_agent in user_agents:
-        fetched = None
-        try:
-            resp = requests.get(
-                clean,
-                allow_redirects=True,
-                timeout=timeout,
-                stream=True,
-                headers={"User-Agent": user_agent, "Accept": "text/html"},
-            )
-            final_url = _http_url(resp.url) or clean
-            status = int(getattr(resp, "status_code", 0) or 0)
-            content_type = (resp.headers or {}).get("Content-Type") or ""
-            body = _response_text_prefix(resp)
-            resp.close()
-            fetched = (status, final_url, content_type, body)
-        except Exception:
-            fetched = None
-
-        verdict = _classify_official_fetch(*fetched) if fetched else None
+        fetched = _fetch_official_with_urllib(clean, timeout, user_agent)
+        if not fetched:
+            continue
+        verdict = _classify_official_fetch(*fetched)
         if verdict:
             return verdict
-        if fetched and verdict == "":
+        if verdict == "":
             return ""
-
-        alt = _fetch_official_with_urllib(clean, timeout, user_agent)
-        if alt:
-            alt_verdict = _classify_official_fetch(*alt)
-            if alt_verdict:
-                return alt_verdict
-            if alt_verdict == "":
-                return ""
         saw_block = True
     if saw_block:
         return ""
