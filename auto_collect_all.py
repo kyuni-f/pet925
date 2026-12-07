@@ -31,6 +31,8 @@ import re
 import json
 import unicodedata
 import random
+import urllib.error
+import urllib.request
 import requests
 from difflib import SequenceMatcher
 from urllib.parse import unquote, urlparse
@@ -805,29 +807,6 @@ _OFFICIAL_URL_NOT_FOUND_MARKERS = (
 )
 
 
-def _response_text_prefix(resp, limit=12000):
-    try:
-        raw = getattr(resp, "content", None)
-        if raw is None and hasattr(resp, "iter_content"):
-            chunks = []
-            size = 0
-            for chunk in resp.iter_content(1024):
-                if not chunk:
-                    continue
-                chunks.append(chunk)
-                size += len(chunk)
-                if size >= limit:
-                    break
-            raw = b"".join(chunks)
-        if isinstance(raw, bytes):
-            return raw[:limit].decode("utf-8", "replace")
-        if isinstance(raw, str):
-            return raw[:limit]
-    except Exception:
-        return ""
-    return ""
-
-
 def _body_looks_like_not_found(text):
     sample = (text or "").lower()
     if not sample:
@@ -838,10 +817,55 @@ def _body_looks_like_not_found(text):
     return "404" in sample and "見つかり" in sample
 
 
+def _classify_official_fetch(status, final_url, content_type, body):
+    """採用する最終URL、不採用なら空文字、遮断で別経路を試すなら None。"""
+    status = int(status or 0)
+    if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
+        return ""
+    if _is_non_page_content_type(content_type):
+        return ""
+    if not is_valid_official_url(final_url):
+        return ""
+    if _body_looks_like_not_found(body):
+        return ""
+    if 200 <= status < 300:
+        return final_url
+    if status in _OFFICIAL_URL_SOFT_BLOCK_STATUSES:
+        return None
+    return ""
+
+
+def _fetch_official_with_urllib(url, timeout, user_agent):
+    """公式ページの生死確認は、標準ライブラリで開く。"""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": user_agent, "Accept": "text/html"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(12000)
+            final_url = _http_url(resp.geturl()) or url
+            content_type = resp.headers.get("Content-Type") or ""
+            status = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(12000) if getattr(exc, "fp", None) else b""
+        final_url = _http_url(getattr(exc, "url", "") or url) or url
+        content_type = (exc.headers.get("Content-Type") if exc.headers else "") or ""
+        status = int(exc.code or 0)
+    except Exception:
+        return None
+    if isinstance(raw, bytes):
+        body = raw.decode("utf-8", "replace")
+    else:
+        body = str(raw or "")
+    return status, final_url, content_type, body
+
+
 def probe_official_page_url(url, timeout=8):
     """
     公式ページとして到達可能なURLなら最終URLを返す。
-    404/410、本文が不存在ページ、403等のボット遮断は採用しない（未確認のリンクを残さない）。
+    ページの生死は Python 標準ライブラリで確認する。404/410 と不存在ページは不採用。
+    403 だけの応答はページがある証拠にしない。
     """
     clean = _http_url(url)
     if not clean or not is_valid_official_url(clean):
@@ -851,39 +875,18 @@ def probe_official_page_url(url, timeout=8):
         "Mozilla/5.0 (compatible; pet925-link-check/1.0)",
         _OFFICIAL_URL_BROWSER_UA,
     )
-    last_blocked = False
+    saw_block = False
     for user_agent in user_agents:
-        try:
-            resp = requests.get(
-                clean,
-                allow_redirects=True,
-                timeout=timeout,
-                stream=True,
-                headers={"User-Agent": user_agent, "Accept": "text/html"},
-            )
-            final_url = _http_url(resp.url) or clean
-            status = int(getattr(resp, "status_code", 0) or 0)
-            content_type = (resp.headers or {}).get("Content-Type") or ""
-            body = _response_text_prefix(resp)
-            resp.close()
-        except Exception:
-            return ""
-
-        if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
-            return ""
-        if _is_non_page_content_type(content_type):
-            return ""
-        if not is_valid_official_url(final_url):
-            return ""
-        if _body_looks_like_not_found(body):
-            return ""
-        if 200 <= status < 300:
-            return final_url
-        if status in _OFFICIAL_URL_SOFT_BLOCK_STATUSES:
-            last_blocked = True
+        fetched = _fetch_official_with_urllib(clean, timeout, user_agent)
+        if not fetched:
             continue
-        return ""
-    if last_blocked:
+        verdict = _classify_official_fetch(*fetched)
+        if verdict:
+            return verdict
+        if verdict == "":
+            return ""
+        saw_block = True
+    if saw_block:
         return ""
     return ""
 

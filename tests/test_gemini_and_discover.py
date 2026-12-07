@@ -1097,6 +1097,14 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
         with patch(
             "auto_collect_all.requests.get",
             side_effect=lambda url, **_kwargs: redirect_map[url],
+        ), patch(
+            "auto_collect_all._fetch_official_with_urllib",
+            side_effect=lambda url, timeout, user_agent: (
+                200,
+                url,
+                "text/html",
+                "<html>product</html>",
+            ),
         ):
             picked_from_chunks = auto_collect_all._pick_official_url(
                 ["https://www.npf.co.jp/assets/img/kv_obi_sp.png?v=1"],
@@ -1110,20 +1118,13 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
 
     def test_probe_official_page_url_rejects_404_and_keeps_200(self):
         """公式URLの到達確認で404は除外し、200は採用する。"""
-        class FakeResp:
-            def __init__(self, url, status_code, content_type="text/html"):
-                self.url = url
-                self.status_code = status_code
-                self.headers = {"Content-Type": content_type}
-
-            def close(self):
-                pass
-
         with patch(
-            "auto_collect_all.requests.get",
-            return_value=FakeResp(
-                "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(
                 404,
+                "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+                "text/html",
+                "404",
             ),
         ):
             self.assertEqual(
@@ -1134,8 +1135,13 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
             )
 
         with patch(
-            "auto_collect_all.requests.get",
-            return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 200),
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(
+                200,
+                "https://www.petline.co.jp/drs/care/e4200/",
+                "text/html",
+                "<html><title>キドニーケア</title></html>",
+            ),
         ):
             self.assertEqual(
                 auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
@@ -1143,21 +1149,22 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
             )
 
         with patch(
-            "auto_collect_all.requests.get",
-            return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 403),
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(403, "https://www.petline.co.jp/drs/care/e4200/", "text/html", ""),
         ):
-            # 403 はページ実在の証拠にしない（GitHub Actions では遮断、ブラウザでは404になることがある）
             self.assertEqual(
                 auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
                 "",
             )
 
-        class Soft404(FakeResp):
-            content = "<html><title>404</title><p>ページが見つかりません</p></html>".encode("utf-8")
-
         with patch(
-            "auto_collect_all.requests.get",
-            return_value=Soft404("https://www.royalcanin.com/jp/cats/products/vet-products/renal-fish-wet-pouch", 200),
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(
+                200,
+                "https://www.royalcanin.com/jp/cats/products/vet-products/renal-fish-wet-pouch",
+                "text/html",
+                "<html><title>404</title><p>ページが見つかりません</p></html>",
+            ),
         ):
             self.assertEqual(
                 auto_collect_all.probe_official_page_url(
