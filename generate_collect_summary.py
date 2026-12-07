@@ -95,6 +95,7 @@ def build_summary_markdown(
     auto_blob_url = f"{repo_base}/blob/{branch}/data/products_auto.csv"
     auto_edit_url = f"{repo_base}/edit/{branch}/data/products_auto.csv"
     main_blob_url = f"{repo_base}/blob/{branch}/data/products.csv"
+    approve_workflow_url = f"{repo_base}/actions/workflows/approve_report_batch.yml"
 
     collected = list(collect_summary.get("collected") or [])
     updated = list(collect_summary.get("updated") or [])
@@ -106,6 +107,12 @@ def build_summary_markdown(
         rjan = normalize_jan(rev.get("jan", ""))
         if rjan:
             reviews_by_jan.setdefault(rjan, []).extend(rev.get("notes") or [])
+
+    report_jans = []
+    for item in collected + updated:
+        jan = normalize_jan(item.get("jan", ""))
+        if jan and jan != "#" and jan not in report_jans:
+            report_jans.append(jan)
 
     lines = []
     if mode == "theme":
@@ -159,7 +166,28 @@ def build_summary_markdown(
     lines.append("")
 
     if mode == "theme":
-        lines.append("> **公開の手順**: 新しく収集された商品は `status = draft` のため、まだ公開サイトには表示されません。上のリンク（または Google スプレッドシート）から内容を確認・修正し、公開したい行の先頭 `draft` を **`ok`** に変えて反映すると、自動で **`data/products.csv` へ統合・公開**され、`products_auto.csv` から移動します。")
+        lines.append("### 問題なければこのレポート分だけ公開")
+        if report_jans:
+            jan_list = ", ".join(f"`{jan}`" for jan in report_jans)
+            lines.append(
+                f"- [**このレポート分だけ公開する**]({approve_workflow_url})"
+                " → `Run workflow` を押し、JAN欄は**空のまま**で実行（最新レポートの分だけ公開。"
+                " 他の下書きは残ります）"
+            )
+            lines.append(f"- このレポートの対象JAN: {jan_list}")
+            lines.append(
+                "- 古いレポートを後から公開したいときだけ、上のリンク先の JAN 欄に"
+                " そのレポートのJANをカンマ区切りで入れて実行してください。"
+            )
+        else:
+            lines.append("- 今回の追加が0件のため、ワンタップ公開の対象はありません。")
+        lines.append("")
+        lines.append(
+            "> **公開の手順（編集が必要な場合）**: 内容を直したい行は上のリンク"
+            "（または Google スプレッドシート）で修正し、公開したい行の先頭 `draft` を"
+            " **`ok`** に変えて反映すると `data/products.csv` へ統合・公開されます。"
+            " 問題ない行だけ先にワンタップ公開し、残りは `draft` / `hold` のまま残せます。"
+        )
         lines.append("")
 
         # ── 今回追加された商品詳細 ──

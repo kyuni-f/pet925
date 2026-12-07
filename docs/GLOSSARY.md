@@ -70,6 +70,8 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `data/theme_list.txt` | テーマ収集の入力。1行に1テーマ（例: `猫 腎臓ケア フード 5件`、件数省略時はデフォルト5件）。 |
 | `data/products_auto.csv` | テーマ自動収集で入った新着商品の確認待ち専用CSV。`draft` の間は非公開。確認・編集して `ok` に変えると自動で `data/products.csv` へ統合・公開され、このファイルから移動する。 |
 | `promote_approved_products.py` | `data/products_auto.csv` の `ok` 行を `data/products.csv` へ統合するスクリプト。 |
+| `approve_collect_batch.py` | 収集レポートに出たJANだけを `draft`→`ok` にして統合公開するスクリプト。他の下書きは残す。 |
+| `data/last_collect_batch.json` | 直近のテーマ収集レポート対象JAN一覧。`approve_report_batch` のワンタップ公開が読む。 |
 | `generate_collect_summary.py` | GitHub Actions の Summary 画面に、収集結果の詳細一覧と編集リンクを自動出力するスクリプト。 |
 | `sync_google_sheet.py` / `scripts/google_apps_script.gs` | Google スプレッドシートとの双方向同期用。設定手順は `docs/GOOGLE_SHEETS_SETUP.md`。 |
 | `name_collect_review.txt` | 商品名収集の要確認メモ。見送りや同じ JAN・同じ商品名の理由。実行のたびに上書き。Git管理外。直す場所は確認ページ。 |
