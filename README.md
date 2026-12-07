@@ -22,7 +22,7 @@
 - **`common.js`** : `main.js`と`search_worker.js`の両方から読み込まれる共通ロジック。検索キーワードの正規化`normalize()`と、種類枠の判定（`isKindCategory` / `itemMatchesKind` / 枠の並び順）
 - **`comment_logic.js`** : 店員コメント（`pickStoreComments()` / `pickKeywordComments()` / 検索語→condタグ紐付け）と、検索画面のよく検索されているワード（`pickPopularSearchWords()`）の選定ロジック。DOM操作から分離し、Jestでのユニットテストを可能にしている
 - **`jsconfig.json`** : エディタ上の型チェック設定。`checkJs`は全体では無効にし、ファイル先頭に`// @ts-check`があるファイル（`common.js`/`comment_logic.js`）だけがオプトインで検査される。`main.js`/`data_master.js`は`// @ts-check`を付けていないため検査対象外（ただしグローバル変数の補完・定義ジャンプのために`include`には含めている）
-- **`tests/`** : ユニットテスト。JS 側は Jest（`npm test`）、Python 側（Gemini 安全ガード・モデル優先順位・文字数リトライ・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外）は `tests/test_gemini_and_discover.py`（`python3 -m unittest discover -s tests`）
+- **`tests/`** : ユニットテスト。JS 側は Jest（`npm test`・42件）、Python 側（Gemini 安全ガード・モデル優先順位・文字数リトライ／切り詰め・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL到達確認・テーマデフォルト5件・下書き承認・Sheets同期・レポート分公開）は `tests/test_gemini_and_discover.py`（`python3 -m unittest discover -s tests`・42件）
 - **`product_data.json`** : 検索エンジンが読み込む商品データベース（メタ情報）
 - **`product_data_*.json`** : 商品データの分割チャンク（ビルド時に生成）
 - **`desc_helper.py`** / **`desc_helper.html`** : 既存商品の説明文だけを作り直すローカルツール（`npm run desc:helper`）。説明取り直し用のブックマークレットもここ
@@ -34,15 +34,16 @@
 - **`approve_collect_batch.py`** / **`data/last_collect_batch.json`** : 収集レポートに出た商品だけを公開するワンタップ用。他の下書きは残す
 - **`generate_collect_summary.py`** : GitHub Actions 実行結果の Summary 画面に、追加商品の詳細（商品名・容量・JAN・タグ・説明文・公式URL・画像・要確認メモ）と該当行・編集画面リンクを出力する
 - **`sync_google_sheet.py` / `scripts/google_apps_script.gs`** : Google スプレッドシートとの双方向同期（`products_auto` 編集タブ・`products_existing` 参照タブ・スマホ用 `操作パネル`）。導入手順は `docs/GOOGLE_SHEETS_SETUP.md` を参照
-- **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py` → `csv_to_json.py` を自動実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持）。`data/products.csv` 更新 push では `csv_to_json.py` のみ実行
-- **`.github/workflows/approve_report_batch.yml`** : Summary レポート確認後に、そのレポート分のJANだけを承認・公開する手動ワークフロー
+- **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py`（出力先 `data/products_auto.csv`・`status=draft`）→ Summary 詳細レポートを実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持・公開サイトはまだ変えない）。`data/products_auto.csv` / `data/products.csv` 更新 push では `promote_approved_products.py` → `csv_to_json.py`（Sheets 設定時は同期も）
+- **`.github/workflows/approve_report_batch.yml`** : Summary レポート確認後に、そのレポート分のJANだけを承認・公開する手動ワークフロー（他の下書きは残す）
+- **`.github/workflows/sync_google_sheet.yml`** : Google スプレッドシートとの手動同期（取り込み／押し出し）。導入は `docs/GOOGLE_SHEETS_SETUP.md`
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）
 - **`name_list.csv`** : `collect_from_names.py` の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない
 - **`data_master.js`** : フィルターや店員コメントなどのマスタースクリプト
 - **`package.json`** : プロジェクトの設定と依存関係を管理する「身分証明書」
 - **`package-lock.json`** : インストールされたライブラリのバージョンを完全に固定する「検品名簿」
-- **`docs/`** : `GLOSSARY.md` (用語集), `MANUAL.md` (運用手順書), `PROJECT_SUMMARY.md` (開発記録), `AI_INSTRUCTIONS.md` (AI用指示書)
+- **`docs/`** : `GLOSSARY.md` (用語集), `MANUAL.md` (運用手順書), `PROJECT_SUMMARY.md` (開発記録), `AI_INSTRUCTIONS.md` (AI用指示書), `GOOGLE_SHEETS_SETUP.md` (スプレッドシート導入)
 - **`README.md`** : プロジェクトの全体概要（このファイル）
 
 ## 🛠 開発者コマンド
@@ -92,7 +93,7 @@ git push -u origin 作業用ブランチ名
 
 ビルドと公開で別名のコマンドは使いません。`python3 csv_to_json.py` は `npm run build` と同じです。CSV だけ更新したいときはマニュアルの `npm run collect`（ビルドなし）を見てください。
 
-> **運用マップと手順の詳細**（商品の増やし方、テーマ全自動収集と Gemini 安全ガード、JAN収集、マスターCSV、ブランチ・PR・マージによる公開手順）は `docs/MANUAL.md` を参照してください。
+> **運用マップと手順の詳細**（商品の増やし方、テーマ下書き収集→確認→`ok`統合公開、Google スプレッドシート編集、Gemini 安全ガード、JAN収集、マスターCSV、ブランチ・PR・マージによる公開手順）は `docs/MANUAL.md` を参照してください。
 
 ## 🖼 画像取得の仕組み
 

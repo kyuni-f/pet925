@@ -41,8 +41,9 @@
 | **Concurrency** | Web Workers API | 10万件規模の検索処理をバックグラウンドで実行（UIフリーズ防止） |
 | **Data Format** | CSV / JSON | 編集用マスター(CSV)と配信・検索用データ(JSON)の分離 |
 | **Persistence** | LocalStorage / IndexedDB | お気に入り保存(LocalStorage) / 大規模データの高速キャッシュ(IndexedDB) |
-| **Infrastructure** | GitHub Pages / GitHub Actions | 静的サイトホスティング（`main` のファイルをそのまま配信）＋自動収集・ビルド（`.github/workflows/auto_discover_publish.yml`） |
-| **AI Integration** | Gemini API (Google AI Studio) | テーマ探索・収集（`auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py`）と説明文作り直し（`desc_helper`） |
+| **Infrastructure** | GitHub Pages / GitHub Actions | 静的サイトホスティング（`main` のファイルをそのまま配信）＋テーマ下書き収集・承認公開・Sheets同期（`auto_discover_publish.yml` / `approve_report_batch.yml` / `sync_google_sheet.yml`） |
+| **AI Integration** | Gemini API (Google AI Studio) | テーマ探索・収集（`auto_discover.py` / `auto_collect_all.py` / `collect_from_names.py`）と説明文作り直し（`desc_helper`）。デフォルトモデルは `gemini-3.1-flash-lite` |
+| **Ops Editing** | Google スプレッドシート（Apps Script） | スマホ／PCで `products_auto` を確認・編集し、`ok` 反映で GitHub へ戻す（導入は `docs/GOOGLE_SHEETS_SETUP.md`） |
 | **Analytics** | Google Analytics (GA4) | 検索キーワード分析、0件ヒット検知。人気語の画面表示は手入力 CSV |
 | **Affiliate** | （停止中） | ショップは検索リンクのみ。収益化コードは温存していない |
 | **Design Concept** | Minimalist / Catalog Style | 余白を活かしたグリッドデザイン、CLS対策済みのUI |
@@ -59,10 +60,11 @@
 | 検索・正規化・Worker | #14 #15 #16 #17 #49 #52 #69 |
 | UI・フィルター・件数表示 | #12 #19 #28〜#42 #88 |
 | 店員コメント・吹き出し | #68 #70 #82 #86 #96 #97 |
-| 画像・JAN収集・説明文 | #13 #43〜#45 #53〜#60 #67 #77 #83 #92 #101 #103 #105 #106 |
-| 公開・Git・ドキュメント | #1 #7 #74 #75 #81 #84 #85 #87 #105 #106 |
+| 画像・JAN収集・説明文 | #13 #43〜#45 #53〜#60 #67 #77 #83 #92 #101 #103 #105 #106 #107 #112 #114 |
+| テーマ自動収集・下書き承認・Sheets | #105 #106 #107 #108 #109 #110 #111 #113 |
+| 公開・Git・ドキュメント | #1 #7 #74 #75 #81 #84 #85 #87 #105 #106 #108 #109 |
 | 収益・法務・セキュリティ | #9 #22 #24 #25 #46 #50 #57 #64 #76 |
-| 品質・テスト・コード整理 | #4 #63 #71〜#73 #78〜#80 #94 #95 |
+| 品質・テスト・コード整理 | #4 #63 #71〜#73 #78〜#80 #94 #95 #107 #112 #114 |
 
 ### 1. ディレクトリ構造の最適化とパスの管理
 - **経過**: `public/` フォルダを廃止し、`index.html` と `data.js` をルートへ移動してデプロイを簡略化。
@@ -774,15 +776,18 @@
 
 - **検索**: Web Worker + 分割 JSON + 重み付けスコア。`common.js` は `normalize` と種類枠の判定（#16 #17 #69 #91）
 - **キャッシュ**: IndexedDB（版管理）と `siteVersion` によるキャッシュバスター（#10 #52）
-- **ビルド・収集**: `csv_to_json.py` は検品・変換のみ。テーマ探索は `auto_discover.py`、JAN 収集・画像取得は `auto_collect_all.py`、商品名起点収集は `collect_from_names.py`（確認ページで5列を戻す。ビルドは別）（#67 #92 #101 #103 #105 #106）
+- **全体フロー（いまの運用）**: テーマ追加（`theme_list.txt`）→ Actions が探索・収集 → `data/products_auto.csv` に下書き（`draft`・未公開）→ Actions Summary の詳細レポートで確認 → 問題なければ「このレポート分だけ公開」、またはスマホ／PC（Google スプレッドシート／CSV）で編集して `ok` → `promote_approved_products.py` が `data/products.csv` へ自動統合 → 公開サイト反映。`products_auto.csv` は確認待ち専用（#108〜#113）
+- **ビルド・収集**: `csv_to_json.py` は検品・変換のみ（公開原本は `products.csv`）。テーマ探索は `auto_discover.py`（件数省略時デフォルト5件）、JAN 収集・画像取得は `auto_collect_all.py`、商品名起点収集は `collect_from_names.py`（確認ページで5列を戻す。ビルドは別）（#67 #92 #101 #103 #105 #106 #108）
 - **画像の次点**: Item Search の10件は `r.r10s.jp`、次に `image_shops.csv`（#101）
 - **お気に入り**: JAN 優先の ID 管理 + localStorage（#47）
 - **店員コメント**: 結果画面の吹き出しは PC/スマホ共通（改行あり・本文はエスケープ）。タグ選択に加え、検索欄がタグ名なら cond 解説を出す。専用 keyword は重ねない。本文は「説明→ポイント→注意→当サイトは」。検索画面は案内（両デバイス）と人気語（スマホ）（#68 #70 #82 #86 #96 #97）
 - **ショップ**: URL が `#` のとき、括弧内の説明を外し、商品名がブランドで始まっていればブランドは重ねない。それ以外はブランド名＋商品名。JAN では検索しない。アフィリエイト提携は停止（#50 #61）
 - **問い合わせ**: Formspree。宛先メールはサイトに出さない（#76）
-- **公開・ブランチ／PR運用**: コードや仕様書変更は本番（`main`）を壊さないよう作業用ブランチ（下書きレーン）で修正・テストし、PR をマージ（`Merge pull request` → `Confirm merge`、完了後に `Delete branch` 可）して本番反映する。`data/theme_list.txt` や `data/products.csv` 更新時は `.github/workflows/auto_discover_publish.yml` が自動収集・ビルド・自動コミットを実行する（新規JAN 0件時は `theme_list.txt` を保持）。Pages は `main` のファイルをそのまま配信するため生成 JSON は Git に入れる（#81 #84 #89 #105 #106）
-- **品質**: JS 側は Jest（2スイート・42件）、Python 側は `unittest`（`tests/test_gemini_and_discover.py` 29件で Gemini 上限ガード・モデル優先順位・404除外・429高速切替・文字数リトライ・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外・テーマデフォルト件数をモック検証）。リンク切れは任意の `npm run check:links`（#80 #83 #99 #106 #107）
-- **説明文・テーマ自動収集・Gemini 安全ガード**: `auto_discover.py` は楽天優先で最小容量JANを特定し、Gemini 由来JANは楽天APIの JAN完全一致＋動物種・ブランド・ケア目的で検証する。犬・猫の動物種判定（イヌリン誤判定回避含む）・ケア目的語グループ一致・語句一致厳格化で誤マッチを防止する。`auto_collect_all.py` はデフォルトモデルを `gemini-3.1-flash-lite` 最優先（`GEMINI_MODEL` で上書き可）とし、最大5商品まとめてバッチ生成・55〜65字目安・最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・薬機法/景表法の禁止語チェックを維持する。容量抽出は全角数字・全角ピリオド（`．`/`｡` 等）・スペース・記号直後の小数値も半角小文字（例: `1.8kg`）へ正規化する。全スクリプト共通で `GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード、404モデル自動除外、クォータ超過429の高速切替・通常モードフォールバックを備える。Google Search Grounding の安定運用には Paid Tier 課金設定＋月額予算アラート目安（500〜1,000円程度）を推奨。`a8` は未設定のときだけメーカー公式の商品ページURL（モールURL・画像/静的アセットURL・非HTML `Content-Type` を除外）を採用し、要確認は `collect_review.txt`（#105 #106 #107）
+- **公開・ブランチ／PR運用**: コードや仕様書変更は本番（`main`）を壊さないよう作業用ブランチ（下書きレーン）で修正・テストし、PR をマージ（`Merge pull request` → `Confirm merge`、完了後に `Delete branch` 可）して本番反映する。テーマ更新は下書き収集、`products_auto.csv` / `products.csv` 更新は統合→公開ビルド。レポート分だけ公開する手動ワークフロー（`approve_report_batch.yml`）もある。Pages は `main` のファイルをそのまま配信するため生成 JSON は Git に入れる（#81 #84 #89 #105 #106 #109 #111 #113）
+- **Google スプレッドシート連携**: Apps Script＋Actions で双方向同期。`products_auto`（編集）／`products_existing`（閲覧）／操作パネル。サービスアカウント不要。導入は `docs/GOOGLE_SHEETS_SETUP.md`（#110）
+- **品質**: JS 側は Jest（2スイート・42件）、Python 側は `unittest`（`tests/test_gemini_and_discover.py` **42件**。Gemini 上限ガード・モデル優先順位・404除外・429高速切替・文字数リトライ／切り詰め採用・犬猫誤マッチ防止・JAN完全一致検証・容量抽出・公式URL画像除外・到達確認（urllib）・テーマデフォルト5件・下書き承認・Sheets同期・レポート分公開をモック検証）。リンク切れは任意の `npm run check:links`（#80 #83 #99 #106 #107 #109〜#114）
+- **説明文・テーマ自動収集・Gemini 安全ガード**: `auto_discover.py` は楽天優先で最小容量JANを特定し、Gemini 由来JANは楽天APIの JAN完全一致＋動物種・ブランド・ケア目的で検証する。犬・猫の動物種判定（イヌリン誤判定回避含む）・ケア目的語グループ一致・語句一致厳格化で誤マッチを防止する。`auto_collect_all.py` はデフォルトモデルを `gemini-3.1-flash-lite` 最優先（`GEMINI_MODEL` で上書き可）とし、最大5商品まとめてバッチ生成・55〜65字目安・最終48〜72字ガード・範囲外のみ通常モードで1回まとめて文字数リトライ・長い場合は切り詰めて採用・薬機法/景表法の禁止語チェックを維持する。容量抽出は全角数字・全角ピリオド（`．`/`｡` 等）・スペース・記号直後の小数値も半角小文字（例: `1.8kg`）へ正規化する。全スクリプト共通で `GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード、404モデル自動除外、クォータ超過429の高速切替・通常モードフォールバックを備える。Google Search Grounding の安定運用には Paid Tier 課金設定＋月額予算アラート目安（500〜1,000円程度）を推奨。公式URL（`a8`）は未設定のときだけメーカー公式の商品ページを採用し、モール／画像・静的アセット／404・410／不存在ページ／403・401・429（未確認）は不採用。生死確認は Python 標準ライブラリ（urllib）。要確認は `collect_review.txt`（#105 #106 #107 #112 #114）
+- **運用コストの目安**: テーマ1回あたり件数はデフォルト5件（バッチサイズと同じ）。Gemini は実行あたり最大10回（環境変数で変更可）。月額予算アラートはおおむね 500〜1,000円程度を想定し、コード側の回数上限と二段構えで抑える（#106 #108）
 - **シェア画像**: `og-image.jpg`（#85）
 - **カード飾り**: `label` は画像左上バッジ、`promo` は説明文下のオレンジ文言。絞り込みは未接続（#88）
 - **キーワードチップ**: `keyword_chips.csv` の語だけ。名前・ブランド・説明にあればカードに出る。`aliases.csv` と `rules.csv` は出さない。フィルターは増えない（#98）
@@ -790,8 +795,8 @@
 - **種類枠**: `animal` / `age` 以外は開く＝種類。デフォルトお悩み。タグ無しはフード（#91）
 - **タグ**: `products.csv` の `tags` 列が正。収集では Gemini（Google検索連携。上限時は通常モードへフォールバック）が `tags.csv` の許可キーから選定し、プログラム側で許可キー検証・動物種整合・並び順整理を行う。ビルド時の自動付与は無し。確認は必須欠け・矛盾・商品名の硬い一致のみ（説明文では提案しない）。`rules.csv` は検索の読みと商品名の付け忘れ確認（#93 #94 #95 #105 #106）
 - **検索別名**: `aliases.csv` で英語ブランドの読みや漢字語のかな/カタカナ検索に対応。タグ・表示には影響しない（#93）
-- **確認レポート**: `npm run build` → `build_report.html`（カード相当のバッジ＋説明文を同行表示）、`npm run check:links` → `check_links_report.html`。どちらも上書き生成・Git管理外（#94 #95）
-- **原本**: `pet925_master.ods` は `products` シートだけ。マクロは `products.csv` だけを書く。タグ・枠・ルール・コメント・画像ショップなどは `data/*.csv` を直接編集（#98 #101）
+- **確認レポート**: Actions Summary（収集商品の詳細＋編集／ワンタップ公開リンク）、`npm run build` → `build_report.html`、`npm run check:links` → `check_links_report.html`。後者2つは上書き生成・Git管理外（#94 #95 #109 #113）
+- **原本**: `pet925_master.ods` は `products` シートだけ。マクロは `products.csv` だけを書く。タグ・枠・ルール・コメント・画像ショップなどは `data/*.csv` を直接編集。自動収集の確認待ちは `products_auto.csv`（#98 #101 #109 #111）
 
 ## 🤖 AI への指示用テンプレート (最新版)
 
@@ -801,15 +806,17 @@ Gemini に相談する際は、以下の情報をコンテキストとして渡�
 16列構成のCSVから `product_data.json` を生成し、Web Workerで10万件を爆速検索するペットフードガイド。
 
 ### 現在の構成
-- 商品の原本は `pet925_master.ods`（シートは `products` だけ）。マクロが `products.csv` を書く。タグ・カテゴリ・ルール・別名・コメント・キーワードチップ・画像ショップ（`image_shops.csv`。収集時だけ）は `data/*.csv` を直接編集する。
-- `csv_to_json.py` が検品・変換・マスタ生成を担当。
+- 公開商品の原本は `data/products.csv`（編集用 ODS のシートも `products` だけ）。テーマ自動収集の確認待ちは `data/products_auto.csv`（`draft`→確認→`ok` で自動統合）。
+- タグ・カテゴリ・ルール・別名・コメント・キーワードチップ・画像ショップ（`image_shops.csv`。収集時だけ）は `data/*.csv` を直接編集する。
+- `csv_to_json.py` が検品・変換・マスタ生成を担当。テーマ運用は `auto_discover.py` → `auto_collect_all.py` →（承認）→ `promote_approved_products.py` → ビルド。
 - `search_worker.js` が大規模データの検索を担当。
 - `index.html` が画面の骨格。描画・フィルターは `main.js`。
 
 ### ルール
 - タグは `tags.csv` に定義されている `key` のみを使用する。
-- 列構成：`name,brand,tags,desc,size,jan,img,amz,rak,yah,a8,label,promo,amz_p,rak_p,yah_p`
+- 列構成：`name,brand,tags,desc,size,jan,img,amz,rak,yah,a8,label,promo,amz_p,rak_p,yah_p`（`products_auto.csv` のみ先頭に `status`）
 - 収集のタグは Gemini が `tags.csv` の許可キーから選定し、プログラム側で検証・動物種整合を行う。ビルドは説明文の単語ではタグを提案しない。タグの正は `tags` 列。確認は必須欠け・矛盾・商品名の硬い一致。同じ商品名でも JAN が違えば警告だけで通す。
+- 公式URL（`a8`）は到達確認できたメーカー公式ページだけ。404や未確認（403等）は `#`。
 
 ---
 ### 105. Gemini Grounding移行とテーマ起点の全自動収集
@@ -839,10 +846,69 @@ Gemini に相談する際は、以下の情報をコンテキストとして渡�
     - **容量（`size`）抽出の全角小数対応（PR #6）**: `WEIGHT_RE` と `_normalize_weight_token()` / `extract_weight()` を強化し、全角数字・全角ピリオド/句点（`．`/`｡`/`。`/`․`/`﹒`）・スペース・全角単位（`ｋｇ`/`ｇ`/`㎏`）・桁区切り（`1,800g`）・記号直後の小数値（`(1.8kg)`、`c/d1.8kg` 等）を半角小文字（`1.8kg` 等）へ正規化。`collect_from_names.weight_grams()` も共通化。
     - **Gemini モデル優先順位の最適化（PR #6）**: `auto_collect_all.py` / `desc_helper.py` のデフォルトを `gemini-3.1-flash-lite` 最優先へ変更し、`GEMINI_MODEL` 環境変数オーバーライドと `/v1beta/models` キャッシュ再利用を追加。
     - **公式URL（`a8`）の画像・静的アセット除外ガード（PR #6）**: `is_static_asset_url()` / `_is_non_page_content_type()` / `is_valid_official_url()` を追加し、画像や `.css`/`.js` 等の静的アセットURL（大文字小文字・クエリ付き・リダイレクト先 `Content-Type` 含む）を選定・確定・マージの各段階で除外。
-    - **ユニットテスト拡充**: `tests/test_gemini_and_discover.py` を 29件へ拡充し、Jest 42件と合わせて全件通過を確認。テーマの件数省略時デフォルトも 5件（`DEFAULT_THEME_LIMIT = 5`）へ調整。
+    - **ユニットテスト拡充**: `tests/test_gemini_and_discover.py` を拡充し、Jest 42件と合わせて全件通過を確認（当時の Python 側は29件。その後の下書き承認・Sheets・公式URL確認で42件へ増加）。
 - **学び**: 実運用テストで見つかった細部のエッジケース（全角小数・404空振り・公式ドメイン内の画像URL）を1つずつユニットテスト付きで潰すことで、自動収集パイプラインの精度と安定性を本番レベルへ引き上げられた。
 
-**最終更新日**: 2026年12月5日（PR #5〜#6 仕様反映：JAN完全一致検証、容量抽出の全角小数対応、gemini-3.1-flash-lite最優先化、公式URL画像・静的アセット除外をドキュメント化）
+### 108. テーマ収集デフォルトを5件に揃え、PR #5〜#6をドキュメントへ反映（PR #7）
+- **経過**: 件数を省略したテーマ収集がデフォルト10件のままだと、1回の説明文バッチ（最大5件）や Gemini の実行上限（デフォルト10回）と噛み合わず、1テーマで呼び過ぎやすい。あわせて PR #5〜#6 のコード修正がドキュメントに追いついていなかった。
+- **対応内容**:
+    - `auto_discover.py` の `DEFAULT_THEME_LIMIT` を **10件 → 5件** に変更（明示指定時の上限20件・下限1件は維持）。
+    - ドキュメント（本サマリー・MANUAL・README・GLOSSARY）へ、JAN完全一致検証・容量の全角小数対応・`gemini-3.1-flash-lite` 最優先・公式URLの画像除外を反映。
+    - デフォルト5件のパース（省略／明示／全角数字／上下限）をユニットテスト化。
+- **学び**: 「1回で処理しやすい件数」を入口のデフォルトにしておくと、バッチサイズやAPI上限と同じ感覚で運用できる。仕様を直したら、同じPRか直後のPRでドキュメントも揃える。
+
+### 109. 自動収集を `products_auto.csv` の下書き承認制へ分離し、Actions詳細レポートを追加（PR #8）
+- **経過**: テーマ収集の結果がそのまま `data/products.csv`（公開原本）へ入ると、説明文・公式URL・タグの確認前にサイトへ出てしまう。運営者が「何が増えたか」を Actions のログから探すのも難しい。
+- **対応内容**:
+    - 新着は **`data/products_auto.csv`** へ分離。先頭列 `status = draft` のあいだは非公開。
+    - `auto_discover.py` は `products.csv` と `products_auto.csv` の両方を重複除外に使う。
+    - `auto_collect_all.py` に `--output` / `--default-status` / `--summary-json` を追加。
+    - `generate_collect_summary.py` で Actions **Summary** に商品ごとの詳細（名・容量・JAN・タグ・説明・公式URL・画像・要確認・編集リンク）を出す。
+    - ワークフローはテーマ更新＝下書き収集、CSV更新＝公開ビルド、と役割を分ける。
+- **学び**: 「集める」と「公開する」をファイルで分けると、自動収集を回しながら目視確認の余地を残せる。レポートを Summary の先頭に置くと、非エンジニアでも GitHub 画面だけで判断しやすい。
+
+### 110. Google スプレッドシート双方向連携（Apps Script・Actions・導入ガイド）（PR #9）
+- **経過**: 下書き確認を GitHub の CSV 編集だけに頼ると、スマホからの修正が難しい。一方で Google Cloud サービスアカウントは導入が重い。
+- **対応内容**:
+    - `scripts/google_apps_script.gs`：`products_auto`（編集・ステータス色分け）／`products_existing`（既存閲覧）／`操作パネル`（スマホ向け）を自動整備。PCメニュー「変更をサイトへ反映／GitHubから読み込む」も搭載。
+    - `sync_google_sheet.py`：`--mode push` / `pull`。Secret 未設定時はスキップして既存フローを壊さない。
+    - `auto_discover_publish.yml` に同期ステップ、`sync_google_sheet.yml` で手動取り込み／押し出し。
+    - 導入手順は `docs/GOOGLE_SHEETS_SETUP.md`（3ステップ）。
+- **学び**: スマホ編集が必要なら、GitHub を直接触らせるより「表計算＋ワンタップ反映」の方が運営に合う。認証を Apps Script の Webアプリ＋共有トークンに寄せると、サービスアカウント無しでも始められる。
+
+### 111. `ok` 行を `products.csv` へ自動統合し、`products_auto.csv` を確認待ち専用化（PR #10）
+- **経過**: PR #8 時点では承認済み行をビルド時に合体する考え方もあったが、「公開原本が2ファイルにまたがる」状態は運用者にとって分かりにくい。確認待ちファイルには未確認だけが残る形にしたい。
+- **対応内容**:
+    - `promote_approved_products.py` を新設。`ok`（`publish`／`公開`／`承認` 等も可）行を `products.csv` へ引っ越し・JAN順ソートし、`products_auto.csv` から削除。
+    - 同じ JAN が既に公開側にあれば既存を保護して重複スキップ。
+    - ワークフローは公開ビルドの直前に自動実行。ローカルは `npm run promote`。
+    - 公開データの正は **`data/products.csv` 1本**。`products_auto.csv` はインボックス専用。
+- **学び**: 承認の瞬間に「引っ越し」まで自動化すると、確認待ちファイルの意味がぶれない。公開側の重複保護を先に決めておくと、再収集や二重承認でも壊れにくい。
+
+### 112. 公式URLの404除外と、長すぎる説明文の切り詰め採用（PR #11）
+- **経過**: 本番テストで、①説明文が77字などで48〜72字を外れて空欄になる、②公式URL（`a8`）に404ページが入る、の2点が出た。
+- **対応内容**:
+    - `probe_official_page_url()` で候補URLをHTTP到達確認。404／410／500系は不採用。
+    - 説明文はリトライ後も長い場合、`hard_fit` で48〜72字へ切り詰めて採用（空欄放置を防ぐ）。短すぎる／禁止語は従来どおり不採用。
+- **学び**: 「範囲外なら捨てる」だけだと運営の手直しが増える。長い文は切り詰め、死んだURLは入れない、と失敗の種類で対処を分ける。
+
+### 113. レポート分だけワンタップ公開（他の下書きは残す）（PR #12）
+- **経過**: 下書きが溜まると、「今回のレポートは問題ないが、以前の draft はまだ直したい」という状態が普通になる。全部まとめて `ok` にする運用だと他の下書きまで公開してしまう。
+- **対応内容**:
+    - `approve_collect_batch.py` と `approve_report_batch.yml` を追加。Summary の「このレポート分だけ公開する」から、直近レポートの JAN だけを `draft`→`ok`→統合。
+    - 対象JANは `data/last_collect_batch.json` に保存。古いレポートを後から出すときだけ JAN を手入力。
+    - 他の `draft`／対象外の `ok`／`hold` はそのまま残す。
+- **学び**: 承認の単位を「ファイル全体」ではなく「今回見たレポート」にすると、確認と公開のリズムが現場に合う。
+
+### 114. 未確認の公式URLを採用しない／生死確認は urllib へ（PR #13〜#14）
+- **経過**: データセンターからの取得ではメーカーサイトが **403（ボット遮断）** を返すことがある。これを「ページがある」と扱うと、スマホのブラウザでは404になる壊れた公式URLが残る。また `requests` だと実在ページも403になり、真偽が分からない。
+- **対応内容**:
+    - 公式URLは **2xx かつ本文が不存在ページでないときだけ**採用。403／401／429は不採用（`#`）。
+    - 生死確認だけ Python 標準ライブラリ（`urllib`）に切り替え。楽天API・Gemini通信は従来どおり `requests`。
+    - 実ページ確認で、壊れていたパスは不採用、実在ページは採用できることを検証。
+- **学び**: 「サーバーから見えたステータス」と「人がブラウザで見る結果」は同じではない。ボット遮断（403）を成功扱いにしないこと、ライブラリごとの見え方の差を実URLで確かめることが、公式リンク品質の最後の守りになる。
+
+**最終更新日**: 2026年12月7日（PR #7〜#14 反映：デフォルト5件、下書き承認制、Google スプレッドシート連携、`ok` 自動統合、レポート分ワンタップ公開、公式URL到達確認の堅牢化。テストは Python `unittest` 42件／Jest 42件）
 
 **作者**: kyuni
 **職業的立ち位置**: フルスタック・個人開発者（Indie Hacker）

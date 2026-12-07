@@ -15,10 +15,13 @@ flowchart TD
   start --> code[見た目や動きを直す]
   start --> pub[サイトに出す]
 
-  add --> theme["data/theme_list.txt にテーマを書く（全自動）"]
+  add --> theme["data/theme_list.txt にテーマを書く"]
   add --> jan["jan_list.csv に JAN を書く"]
   add --> names["name_list.csv に brand と name を書く"]
-  theme --> actions["push → GitHub Actions が探索・収集・ビルド・自動コミット"]
+  theme --> actions["push → Actions が探索・収集し products_auto.csv へ下書き"]
+  actions --> report["Actions Summary でレポート確認"]
+  report --> approve["レポート分ワンタップ公開、または Sheets/CSV で編集して ok"]
+  approve --> promote["ok 行が products.csv へ自動統合・公開"]
   jan --> collect["npm run collect:all"]
   names --> collectNames["npm run collect:names"]
   collect --> csv["data/products.csv に追加または一部更新"]
@@ -44,19 +47,21 @@ flowchart TD
   pub --> buildPub["npm run build & テスト確認"]
   buildPub --> git["作業用ブランチへ commit → push → PR 作成 → Merge"]
   git --> live[main 反映・GitHub Pages に公開]
-  actions --> live
+  promote --> live
 ```
 
 ### 役割の切り分け
 
 | 役割 | 担当 | やること | やらないこと |
 |---|---|---|---|
-| **テーマから未登録JANを探す** | `auto_discover.py`（`npm run discover:auto`） | `data/theme_list.txt` から候補商品を調べ、楽天優先で未登録の最小容量JANを `data/jan_list.csv` へ出力（犬・猫誤マッチ防止・API上限ガード付き） | `products.csv` や JSON の更新はしない |
-| **集める（JAN）** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグ・公式URLを取る（最大5件バッチ生成・文字数リトライ・API上限ガード付き） | サイト用 JSON は作らない（`collect:all` なら続けてビルドする） |
+| **テーマから未登録JANを探す** | `auto_discover.py`（`npm run discover:auto`） | `data/theme_list.txt` から候補商品を調べ、楽天優先で未登録の最小容量JANを `data/jan_list.csv` へ出力（件数省略時デフォルト5件・犬・猫誤マッチ防止・API上限ガード付き）。既存は `products.csv` と `products_auto.csv` の両方を除外 | 公開 JSON の更新はしない |
+| **集める（JAN）** | `auto_collect_all.py`（`npm run collect`） | JAN から商品名・画像・説明・タグ・公式URLを取る（最大5件バッチ生成・文字数リトライ／切り詰め・API上限ガード付き）。Actions では `products_auto.csv` へ `draft` 保存 | サイト用 JSON は作らない（ローカルの `collect:all` なら続けてビルドする） |
 | **集める（商品名）** | `collect_from_names.py`（`npm run collect:names`） | ブランドと商品名から JAN・画像・説明・タグを取る。確認ページで5列を直して CSV に戻せる | サイト用 JSON は作らない。見送り（JAN が無い行）はボタンでは書けない |
 | **説明だけ取り直す** | `desc_helper.py`（`npm run desc:helper`） | 商品名＋任意の公式ページ事実から `desc` を生成。タグは変更しない | CSV への自動書き込み、名前・画像・タグの更新はしない |
-| **検品して配る形にする** | `csv_to_json.py`（`npm run build`） | CSV の検証、JSON / `data_master.js` の生成、`images/{JAN}` があれば採用。確認用に `build_report.html` を出力（必須タグ欠け・矛盾・商品名の硬い一致・お悩みタグなし。JAN形式などはターミナル。説明文ではタグを提案しない） | ネットから画像は取らない |
-| **GitHub で自動収集・公開する** | `.github/workflows/auto_discover_publish.yml` | `data/theme_list.txt` 更新 push で探索→収集→ビルド→自動コミット。`data/products.csv` 更新 push でビルド→自動コミット | 新規JANが0件のときに `theme_list.txt` を消すことはしない |
+| **承認して公開原本へ移す** | `promote_approved_products.py`（`npm run promote`）／`approve_collect_batch.py` | `products_auto.csv` の `ok` 行（またはレポート分の JAN）を `products.csv` へ統合し、確認待ちファイルから削除 | `draft`／`hold` 行は触らない |
+| **検品して配る形にする** | `csv_to_json.py`（`npm run build`） | 公開原本 `products.csv` の検証、JSON / `data_master.js` の生成、`images/{JAN}` があれば採用。確認用に `build_report.html` を出力（必須タグ欠け・矛盾・商品名の硬い一致・お悩みタグなし。JAN形式などはターミナル。説明文ではタグを提案しない） | ネットから画像は取らない。`products_auto.csv` は公開対象にしない |
+| **GitHub で自動収集・公開する** | `.github/workflows/auto_discover_publish.yml`／`approve_report_batch.yml` | テーマ更新で下書き収集＋Summaryレポート。`ok` 反映やレポート分承認のあと統合→公開ビルド。Sheets 設定時は同期も実行 | 新規JANが0件のときに `theme_list.txt` を消すことはしない。確認前に公開しない |
+| **スマホ／PCで下書きを編集する** | Google スプレッドシート（`docs/GOOGLE_SHEETS_SETUP.md`） | `products_auto` を確認・修正し `ok` にしてサイトへ反映。既存は `products_existing` で閲覧 | サービスアカウントは不要。未設定ならスキップされる |
 | **リンクの生死を見る** | `check_links.py`（`npm run check:links`） | `img` と `a8` の URL が 404 や 1px になっていないか確認。結果を `check_links_report.html` に出力 | CSV は書き換えない。ビルドにも使わない |
 | **画面で探す** | `main.js` + `search_worker.js` | 検索、フィルター、お気に入り、店員コメント | マスター CSV は読まない。ビルド済み JSON を読む |
 
@@ -64,7 +69,8 @@ flowchart TD
 
 | やりたいこと | 触る場所 | そのあと |
 |---|---|---|
-| テーマ指定で商品を全自動収集・公開する | `data/theme_list.txt` | push で GitHub Actions が自動実行（§3B）。ローカル確認は `npm run discover:auto` |
+| テーマ指定で商品を自動収集し、確認後に公開する | `data/theme_list.txt` | push で Actions が下書き収集（§3B）→ Summary 確認 → レポート分公開または Sheets/CSV で `ok`。ローカル確認は `npm run discover:auto` |
+| 下書きをスマホ／PCで直して公開する | Google スプレッドシートまたは `data/products_auto.csv` | 内容を直し `draft`→`ok` にして反映（§3B / `docs/GOOGLE_SHEETS_SETUP.md`） |
 | 商品を増やす（JANが分かっている） | `jan_list.csv` | `npm run collect:all` → 目視 → 必要なら §9 で公開 |
 | 商品を増やす（ブランドと商品名だけ） | `name_list.csv` | `npm run collect:names` → 確認ページで直して「CSVに反映」→ `npm run build` → 必要なら §9 で公開 |
 | 説明文だけを作り直す | `npm run desc:helper`（商品名を貼って生成 → `desc` に貼る。`tags` は触らない） | `npm run build` |
@@ -242,13 +248,13 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 ## 3B. テーマからの自動収集（GitHub自動運用）
 
-`data/theme_list.txt` にテーマを書いて更新するだけで、リサーチ → 収集 → 公開用JSON生成までを全自動で行います。
+`data/theme_list.txt` にテーマを書いて更新すると、リサーチ → 収集までが自動で走り、新着は **`data/products_auto.csv` の下書き（未公開）** に入ります。Actions の Summary レポートで確認し、問題なければワンタップ公開、またはスプレッドシート／CSV で直して `ok` にすると `data/products.csv` へ統合されてサイトに出ます。
 
 ### ローカルでの確認手順
 
 1. `data/theme_list.txt` に、1行1テーマで条件を書く（例: `猫 腎臓ケア フード 5件`、`犬 皮膚ケア フード 3件`）。件数指定を省略した場合は **デフォルト5件**・上限20件（`#` 始まりの行はコメント扱い）。
 2. ローカルで試すときは `npm run discover:auto`（`auto_discover.py`）を実行する。
-   - Gemini（Google検索連携。上限時は通常モードへフォールバック）で、楽天カタログ照合の予備候補も含め多めに候補商品を探す（既存の `data/products.csv` にある商品名・JANは除外）。
+   - Gemini（Google検索連携。上限時は通常モードへフォールバック）で、楽天カタログ照合の予備候補も含め多めに候補商品を探す（既存の `data/products.csv` と `data/products_auto.csv` にある商品名・JANは除外）。
    - **楽天優先で単品最小容量13桁JANを特定する（Gemini消費を最小化）**:
      1. 初回リサーチでJANが付いていれば楽天 Product Search API で **JAN完全一致・動物種・ブランド・ケア目的** を再検証（楽天の長文商品名でも4条件が合えば採用。Gemini追加消費なし）。
      2. 未特定なら楽天 Product Search API の段階キーワード検索で最小容量JANを特定（Gemini追加消費なし）。
