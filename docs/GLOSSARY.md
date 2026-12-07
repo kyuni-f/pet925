@@ -53,10 +53,12 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `comment_logic.js` | 店員コメントと、検索画面の「よく検索されているワード」をどれにするか決めるロジック。検索欄の語から cond タグ解説へ結ぶ処理も含む。 |
 | `data_master.js` | タグ、カテゴリ、`tagKeywords`、`searchAliases`、キーワードチップ、店員コメント、よく検索されているワード、問い合わせ用の `FORMSPREE_FORM_ID`。**ビルドが生成する。手編集しない。** |
 | `csv_to_json.py` | ビルド本体。CSV → JSON、検品。画像は取らない。 |
-| `auto_collect_all.py` | JANから画像と商品名を取り、最大5件バッチの Gemini（Google検索連携＋通常モードフォールバック）で 55〜65字目安（最終48〜72字ガード・範囲外のみ1回まとめて文字数リトライ・禁止語チェック付き）の説明文・タグ・公式URL候補を付けて `products.csv` を更新する。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。 |
+| `auto_collect_all.py` | JANから画像と商品名を取り、最大5件バッチの Gemini（Google検索連携＋通常モードフォールバック）で 55〜65字目安（最終48〜72字ガード・範囲外はリトライ後に切り詰め可・禁止語チェック付き）の説明文・タグ・公式URL候補を付ける。Actions では `products_auto.csv` へ下書き保存。公式URLは urllib で到達確認。`GEMINI_MAX_CALLS_PER_RUN`（デフォルト10回/実行）の上限ガード付き。 |
 | `collect_from_names.py` | ブランドと商品名から収集する。楽天検索は1商品1回。終わると確認ページが開く。 |
-| `auto_discover.py` | `data/theme_list.txt` からテーマを読み、Gemini で未登録候補を探索し、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini 補完）で最小容量JANを `data/jan_list.csv` へ出す。 |
-| `.github/workflows/auto_discover_publish.yml` | GitHub Actions の自動運用定義。`data/theme_list.txt` 更新 push で探索→収集→ビルド→自動コミット（新規JAN 0件時は `theme_list.txt` を保持）。`data/products.csv` 更新 push でビルドのみ自動実行。 |
+| `auto_discover.py` | `data/theme_list.txt` からテーマを読み、Gemini で未登録候補を探索し、楽天優先のJAN特定（件数省略時デフォルト5件・犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini 補完）で最小容量JANを `data/jan_list.csv` へ出す。 |
+| `.github/workflows/auto_discover_publish.yml` | GitHub Actions の自動運用定義。テーマ更新で探索→`products_auto.csv` 下書き収集＋Summaryレポート（新規JAN 0件時は `theme_list.txt` を保持・公開はしない）。`products_auto.csv` / `products.csv` 更新で `ok` 統合→公開ビルド（Sheets設定時は同期も）。 |
+| `.github/workflows/approve_report_batch.yml` | Summary のレポート分だけをワンタップ公開する手動ワークフロー。他の下書きは残す。 |
+| `.github/workflows/sync_google_sheet.yml` | Google スプレッドシートとの手動同期（取り込み／押し出し）。 |
 | `check_links.py` | `img` と `a8` の URL が生きているか確認する。ビルドには使わない。CSV は書き換えない。 |
 | `build_report.html` | `npm run build` のたびに上書きされる確認用レポート。データ不備・必須タグ欠け・タグの矛盾・商品名からの硬い一致・お悩みタグなし（aliases.csv の当たり付き）を色分けして表示。JAN形式などはターミナル。説明文の単語ではタグを提案しない。`products.csv`/ODS は書き換えない。Git管理外（`.gitignore`）。ブラウザで開く。 |
 | `check_links_report.html` | `npm run check:links` のたびに上書きされる確認用レポート。切れ・要確認をJAN/商品名付きの表で表示。Git管理外（`.gitignore`）。ブラウザで開く。 |
@@ -75,7 +77,7 @@ npm run check:links    # 画像URLと公式ページURLのリンク切れ確認�
 | `generate_collect_summary.py` | GitHub Actions の Summary 画面に、収集結果の詳細一覧と編集リンクを自動出力するスクリプト。 |
 | `sync_google_sheet.py` / `scripts/google_apps_script.gs` | Google スプレッドシートとの双方向同期用。設定手順は `docs/GOOGLE_SHEETS_SETUP.md`。 |
 | `name_collect_review.txt` | 商品名収集の要確認メモ。見送りや同じ JAN・同じ商品名の理由。実行のたびに上書き。Git管理外。直す場所は確認ページ。 |
-| `collect_review.txt` | JAN収集の要確認メモ。公式ページを特定できない、年齢や犬猫の表示が食い違う、Geminiが失敗した、など。実行のたびに上書き。Git管理外。直す場所は `products.csv`。 |
+| `collect_review.txt` | JAN収集の要確認メモ。公式ページを特定できない、年齢や犬猫の表示が食い違う、Geminiが失敗した、など。実行のたびに上書き。Git管理外。直す場所はテーマ収集なら `products_auto.csv`、手収集なら `products.csv`。 |
 | `data/comments.csv` | 検索結果上部の店員コメント（PC/スマホ共通）。`animal` / `cond` / `keyword`。セル内改行はダブルクォートで囲むと画面でも改行。本文の型は「説明 → ポイント → 注意点 → 当サイトは」。 |
 | `data/aliases.csv` | 検索専用の読み（`keyword,reading`）。バッジやフィルターには出ない。 |
 | `data/image_shops.csv` | Item Search の画像で、`r.r10s.jp` の次に選ぶ楽天ショップID。上の行ほど優先。収集時だけ読む。ビルドは読まない。 |
@@ -232,9 +234,9 @@ CSV の列の意味:
 |---|---|
 | **DRY** | Don't Repeat Yourself。同じ処理を2箇所に書かない。`common.js` / `pet_utils.py` が典型。 |
 | **リファクタリング** | 動きは変えず、読みやすく直すこと。 |
-| **ユニットテスト** | 小さな関数単体のテスト。JS 側は `tests/` で `npm test`（Jest：`common.js` と `comment_logic.js`）、Python 側は `tests/test_gemini_and_discover.py` で `python3 -m unittest discover -s tests`（Gemini 安全ガード・文字数リトライ・犬猫誤マッチ防止）。全ファイルには書かない。 |
+| **ユニットテスト** | 小さな関数単体のテスト。JS 側は `tests/` で `npm test`（Jest：`common.js` と `comment_logic.js`・42件）、Python 側は `tests/test_gemini_and_discover.py` で `python3 -m unittest discover -s tests`（Gemini 安全ガード・文字数リトライ／切り詰め・犬猫誤マッチ防止・公式URL確認・下書き承認・Sheets同期など・42件）。全ファイルには書かない。 |
 | **テストスイート** | テストファイル1つ分。`npm test` の `Test Suites: 2` はファイルが2つ、という意味。 |
-| **テストケース** | 個々の確認項目。今は42件（`normalize` 7、種類枠 5、店員コメント・よく検索されているワード 30）。スイート数よりこちらが「何を守っているか」。 |
+| **テストケース** | 個々の確認項目。JS は今42件（`normalize` 7、種類枠 5、店員コメント・よく検索されているワード 30）。Python も42件。スイート数よりこちらが「何を守っているか」。 |
 | **モック** | 本物の代わりに用意する偽物（画面、API、Worker）。増やすとテスト自体が壊れやすいので、このサイトでは DOM や外部 API までモックしない。 |
 | **JSDoc** | 関数の上に書くコメント。`@param` は引数、`@returns` は戻り値、`@type` は変数の型。プログラムは無視し、エディタだけが読む。 |
 | **`@ts-check`** | ファイル先頭に書くと、そのファイルだけ型を検査する。今は `common.js` と `comment_logic.js`。`jsconfig.json` の `checkJs` は `false`（全体オフ、個別にオン）。 |
