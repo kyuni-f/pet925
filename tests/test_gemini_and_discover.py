@@ -1145,10 +1145,51 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
         with patch(
             "auto_collect_all.requests.get",
             return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 403),
+        ), patch(
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(403, "https://www.petline.co.jp/drs/care/e4200/", "text/html", ""),
         ):
-            # 403 はページ実在の証拠にしない（GitHub Actions では遮断、ブラウザでは404になることがある）
+            # 両方とも遮断だけのときは未確認として残さない
             self.assertEqual(
                 auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
+                "",
+            )
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=FakeResp("https://www.royalcanin.com/jp/cats/products/vet-products/renal-with-fish-4067", 403),
+        ), patch(
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(
+                200,
+                "https://www.royalcanin.com/jp/cats/products/vet-products/renal-with-fish-4067",
+                "text/html",
+                "<html><title>腎臓サポート</title></html>",
+            ),
+        ):
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url(
+                    "https://www.royalcanin.com/jp/cats/products/vet-products/renal-with-fish-4067"
+                ),
+                "https://www.royalcanin.com/jp/cats/products/vet-products/renal-with-fish-4067",
+            )
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=FakeResp("https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine", 403),
+        ), patch(
+            "auto_collect_all._fetch_official_with_urllib",
+            return_value=(
+                404,
+                "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine",
+                "text/html",
+                "404",
+            ),
+        ):
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url(
+                    "https://www.royalcanin.com/jp/dogs/products/vet-products/cardiac-wet-canine"
+                ),
                 "",
             )
 
