@@ -1,4 +1,4 @@
-const siteVersion = '20261207050748';
+const siteVersion = '20261207051432';
 const tagMaster = {
     "animal": {
         "dog": "犬 (DOG)",
