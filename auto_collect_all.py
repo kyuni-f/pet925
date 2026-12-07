@@ -791,37 +791,100 @@ _OFFICIAL_URL_DEAD_STATUSES = {400, 404, 410, 451}
 _OFFICIAL_URL_SOFT_BLOCK_STATUSES = {401, 403, 429}
 
 
+_OFFICIAL_URL_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+_OFFICIAL_URL_NOT_FOUND_MARKERS = (
+    "ページが見つかりません",
+    "お探しのページ",
+    "ご指定のページ",
+    "page not found",
+    "404 not found",
+    "this page does not exist",
+)
+
+
+def _response_text_prefix(resp, limit=12000):
+    try:
+        raw = getattr(resp, "content", None)
+        if raw is None and hasattr(resp, "iter_content"):
+            chunks = []
+            size = 0
+            for chunk in resp.iter_content(1024):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                size += len(chunk)
+                if size >= limit:
+                    break
+            raw = b"".join(chunks)
+        if isinstance(raw, bytes):
+            return raw[:limit].decode("utf-8", "replace")
+        if isinstance(raw, str):
+            return raw[:limit]
+    except Exception:
+        return ""
+    return ""
+
+
+def _body_looks_like_not_found(text):
+    sample = (text or "").lower()
+    if not sample:
+        return False
+    if any(marker.lower() in sample for marker in _OFFICIAL_URL_NOT_FOUND_MARKERS):
+        return True
+    # Next.js 等のソフト404は本文に "404" と「見つかり」が同時に出ることがある
+    return "404" in sample and "見つかり" in sample
+
+
 def probe_official_page_url(url, timeout=8):
     """
     公式ページとして到達可能なURLなら最終URLを返す。
-    404/410 等の明確なデッドリンクは空文字。403等のボット遮断は形が正しければ候補として残す。
+    404/410、本文が不存在ページ、403等のボット遮断は採用しない（未確認のリンクを残さない）。
     """
     clean = _http_url(url)
     if not clean or not is_valid_official_url(clean):
         return ""
-    try:
-        resp = requests.get(
-            clean,
-            allow_redirects=True,
-            timeout=timeout,
-            stream=True,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; pet925-link-check/1.0)"},
-        )
-        final_url = _http_url(resp.url) or clean
-        status = int(getattr(resp, "status_code", 0) or 0)
-        content_type = (resp.headers or {}).get("Content-Type") or ""
-        resp.close()
-    except Exception:
-        return ""
 
-    if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
+    user_agents = (
+        "Mozilla/5.0 (compatible; pet925-link-check/1.0)",
+        _OFFICIAL_URL_BROWSER_UA,
+    )
+    last_blocked = False
+    for user_agent in user_agents:
+        try:
+            resp = requests.get(
+                clean,
+                allow_redirects=True,
+                timeout=timeout,
+                stream=True,
+                headers={"User-Agent": user_agent, "Accept": "text/html"},
+            )
+            final_url = _http_url(resp.url) or clean
+            status = int(getattr(resp, "status_code", 0) or 0)
+            content_type = (resp.headers or {}).get("Content-Type") or ""
+            body = _response_text_prefix(resp)
+            resp.close()
+        except Exception:
+            return ""
+
+        if status in _OFFICIAL_URL_DEAD_STATUSES or status >= 500:
+            return ""
+        if _is_non_page_content_type(content_type):
+            return ""
+        if not is_valid_official_url(final_url):
+            return ""
+        if _body_looks_like_not_found(body):
+            return ""
+        if 200 <= status < 300:
+            return final_url
+        if status in _OFFICIAL_URL_SOFT_BLOCK_STATUSES:
+            last_blocked = True
+            continue
         return ""
-    if _is_non_page_content_type(content_type):
+    if last_blocked:
         return ""
-    if not is_valid_official_url(final_url):
-        return ""
-    if status in _OFFICIAL_URL_SOFT_BLOCK_STATUSES or 200 <= status < 300:
-        return final_url
     return ""
 
 

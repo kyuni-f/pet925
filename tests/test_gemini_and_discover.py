@@ -1146,10 +1146,24 @@ class TestOfficialUrlAssetGuard(unittest.TestCase):
             "auto_collect_all.requests.get",
             return_value=FakeResp("https://www.petline.co.jp/drs/care/e4200/", 403),
         ):
-            # ボット遮断(403)は形が正しければ候補として残す
+            # 403 はページ実在の証拠にしない（GitHub Actions では遮断、ブラウザでは404になることがある）
             self.assertEqual(
                 auto_collect_all.probe_official_page_url("https://www.petline.co.jp/drs/care/e4200/"),
-                "https://www.petline.co.jp/drs/care/e4200/",
+                "",
+            )
+
+        class Soft404(FakeResp):
+            content = "<html><title>404</title><p>ページが見つかりません</p></html>".encode("utf-8")
+
+        with patch(
+            "auto_collect_all.requests.get",
+            return_value=Soft404("https://www.royalcanin.com/jp/cats/products/vet-products/renal-fish-wet-pouch", 200),
+        ):
+            self.assertEqual(
+                auto_collect_all.probe_official_page_url(
+                    "https://www.royalcanin.com/jp/cats/products/vet-products/renal-fish-wet-pouch"
+                ),
+                "",
             )
 
     def test_trim_description_hard_fit_and_finalize_rejects_404_official_url(self):
