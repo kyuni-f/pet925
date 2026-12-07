@@ -59,6 +59,11 @@ jobs:
               --output data/products_auto.csv \
               --default-status draft \
               --summary-json /tmp/collect_summary.json
+            python3 approve_collect_batch.py \
+              --write-batch-from-summary /tmp/collect_summary.json \
+              --batch-json data/last_collect_batch.json \
+              --themes-file /tmp/themes_input.txt \
+              --run-id "${{ github.run_id }}"
             : > data/theme_list.txt
           else
             echo "新規JANが0件のため data/theme_list.txt は消去せず保持します。"

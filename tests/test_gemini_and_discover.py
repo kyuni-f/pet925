@@ -1445,6 +1445,117 @@ class TestProductsAutoSplitAndSummary(unittest.TestCase):
             self.assertIn("過去承認済み", pub_md)
             self.assertIn("公開中の商品総数（`data/products.csv`） | **2件**", pub_md)
             self.assertIn("確認待ち（未公開）の商品一覧（全1件）", pub_md)
+            self.assertIn("問題なければこのレポート分だけ公開", md)
+            self.assertIn("approve_report_batch.yml", md)
+            self.assertIn("`4900000000303`", md)
+
+    def test_approve_collect_batch_publishes_only_report_jans(self):
+        import approve_collect_batch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            batch_json = os.path.join(tmpdir, "last_collect_batch.json")
+            main_header = auto_collect_all.FIELD_NAMES + ["exclude_tags"]
+            auto_header = auto_collect_all.AUTO_FIELD_NAMES
+
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=main_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in main_header} | {"name": "既存商品", "jan": "4900000000401"})
+
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=auto_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in auto_header} | {
+                    "status": "draft", "name": "今回レポート商品", "jan": "4900000000402",
+                    "brand": "A", "tags": "dog", "desc": "説明",
+                })
+                w.writerow({k: "#" for k in auto_header} | {
+                    "status": "draft", "name": "あとで編集予定", "jan": "4900000000403",
+                    "brand": "B", "tags": "cat", "desc": "保留説明",
+                })
+                w.writerow({k: "#" for k in auto_header} | {
+                    "status": "ok", "name": "別件で既にok", "jan": "4900000000404",
+                    "brand": "C", "tags": "dog", "desc": "別件",
+                })
+                w.writerow({k: "#" for k in auto_header} | {
+                    "status": "hold", "name": "保留指定", "jan": "4900000000405",
+                    "brand": "D", "tags": "dog", "desc": "保留",
+                })
+
+            payload = approve_collect_batch.build_collect_batch_payload(
+                collect_summary={
+                    "collected": [
+                        {"jan": "4900000000402", "name": "今回レポート商品", "status": "draft"},
+                        {"jan": "4900000000405", "name": "保留指定", "status": "hold"},
+                    ],
+                    "updated": [],
+                },
+                themes=["犬 テスト 1件"],
+                run_id="123",
+            )
+            approve_collect_batch.write_collect_batch_json(batch_json, payload)
+            self.assertEqual(payload["jans"], ["4900000000402", "4900000000405"])
+
+            result = approve_collect_batch.approve_collect_batch(
+                batch_json_path=batch_json,
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+            )
+            self.assertEqual(result["error"], "")
+            self.assertEqual([x["jan"] for x in result["approved"]], ["4900000000402"])
+            self.assertEqual([x["jan"] for x in result["skipped_held"]], ["4900000000405"])
+            self.assertEqual([x["jan"] for x in result["promoted"]], ["4900000000402"])
+
+            with open(main_csv, "r", encoding="utf-8-sig", newline="") as f:
+                main_rows = list(csv.DictReader(f))
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                auto_rows = list(csv.DictReader(f))
+
+            self.assertEqual([r["jan"] for r in main_rows], ["4900000000401", "4900000000402"])
+            # 他の draft / 対象外 ok / hold は残る
+            self.assertEqual(
+                {(r["jan"], r["status"]) for r in auto_rows},
+                {
+                    ("4900000000403", "draft"),
+                    ("4900000000404", "ok"),
+                    ("4900000000405", "hold"),
+                },
+            )
+
+            with open(batch_json, "r", encoding="utf-8") as f:
+                left = json.load(f)
+            self.assertEqual(left["jans"], ["4900000000405"])
+
+    def test_promote_only_jans_leaves_other_ok_rows(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            main_csv = os.path.join(tmpdir, "products.csv")
+            auto_csv = os.path.join(tmpdir, "products_auto.csv")
+            main_header = auto_collect_all.FIELD_NAMES + ["exclude_tags"]
+            auto_header = auto_collect_all.AUTO_FIELD_NAMES
+
+            with open(main_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=main_header)
+                w.writeheader()
+
+            with open(auto_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=auto_header)
+                w.writeheader()
+                w.writerow({k: "#" for k in auto_header} | {"status": "ok", "name": "対象", "jan": "4900000000501"})
+                w.writerow({k: "#" for k in auto_header} | {"status": "ok", "name": "対象外", "jan": "4900000000502"})
+
+            res = promote_approved_products.promote_approved_products(
+                products_csv=main_csv,
+                products_auto_csv=auto_csv,
+                only_jans=["4900000000501"],
+            )
+            self.assertEqual([r["jan"] for r in res["promoted"]], ["4900000000501"])
+            with open(auto_csv, "r", encoding="utf-8-sig", newline="") as f:
+                auto_rows = list(csv.DictReader(f))
+            self.assertEqual(len(auto_rows), 1)
+            self.assertEqual(auto_rows[0]["jan"], "4900000000502")
+            self.assertEqual(auto_rows[0]["status"], "ok")
 
     def test_promote_approved_skips_duplicate_jan_and_preserves_main_row(self):
         with tempfile.TemporaryDirectory() as tmpdir:

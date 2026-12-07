@@ -281,9 +281,9 @@ Gemini API の呼び出し最適化・上限ガード（`GEMINI_MAX_CALLS_PER_RU
 
 **確認と公開の手順（GitHub 画面／Google スプレッドシート／PC 共通）**:
 1. リポジトリ上部の **Actions** タブを開き、一番上の `auto_discover_publish` を開く → 画面先頭の **Summary** に今回追加された商品の詳細レポートが表示されます。
-2. レポート内の **「Google スプレッドシートで開く」** または **「`data/products_auto.csv` をこのまま編集して公開する」** リンクを開く（PC で `data/products_auto.csv` を開いても可）。
-3. 内容を確認・必要なら修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて反映（スプレッドシートならメニュー／操作パネル、GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
-4. 自動で `ok` 行が `data/products.csv` へ統合・公開され、`products_auto.csv` からは消えて確認待ちだけが残ります。`auto_discover_publish` と `pages build and deployment` が両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
+2. **レポートの内容に問題がない場合**: Summary 内の **「このレポート分だけ公開する」** を開き、`Run workflow` を実行します（JAN欄は空のままでOK）。**そのレポートで追加された商品だけ**が `products.csv` へ統合・公開され、他の下書き（あとで編集予定の draft）はそのまま残ります。対象JANは `data/last_collect_batch.json` に保存されています。
+3. **編集が必要な場合**: レポート内の **「Google スプレッドシートで開く」** または **「`data/products_auto.csv` をこのまま編集して公開する」** リンクを開く（PC で `data/products_auto.csv` を開いても可）。内容を確認・修正し、公開したい行の先頭 `draft` を **`ok`** に書き換えて反映（スプレッドシートならメニュー／操作パネル、GitHub 上なら **Commit changes**）。公開しない行は `draft` や `hold` のまま残すか削除します。
+4. `ok` 行が `data/products.csv` へ統合・公開され、`products_auto.csv` からは消えて確認待ちだけが残ります。`auto_discover_publish`（または `approve_report_batch`）と `pages build and deployment` が両方緑チェックになれば公開サイト（`https://kyuni-f.github.io/pet925/`）に反映完了です。
 
 **Google スプレッドシート連携（PC・スマホアプリで編集したい場合）**:
 - `sync_google_sheet.py` と `scripts/google_apps_script.gs` を使うと、Google スプレッドシート上で `products_auto`（自動収集・編集用）と `products_existing`（既存閲覧用）を分けて確認・編集し、そのままサイトへ公開できます。初期設定手順は `docs/GOOGLE_SHEETS_SETUP.md` を参照してください。

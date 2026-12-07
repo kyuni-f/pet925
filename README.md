@@ -31,9 +31,11 @@
 - **`auto_discover.py`** : `data/theme_list.txt` のテーマ（例: 「猫 腎臓ケア フード 5件」、件数省略時はデフォルト5件）をもとに、Gemini で未登録候補を探索し（`data/products.csv` と `data/products_auto.csv` の両方を重複除外）、楽天優先のJAN特定（犬・猫誤マッチ防止・ケア目的語一致ガード付き、決まらない場合のみ Gemini Grounding 補完）で最小容量JANを `data/jan_list.csv` へ書き出す
 - **`data/products_auto.csv`** : GitHub Actions のテーマ自動収集で追加された商品の確認待ち（インボックス）専用ファイル。先頭列 `status` が `draft` の間は非公開、`ok` に変更して反映すると `promote_approved_products.py` が自動で `data/products.csv` へ統合・公開し、`products_auto.csv` から移動する
 - **`promote_approved_products.py`** : `data/products_auto.csv` の承認済み（`ok`）行を `data/products.csv` へ自動統合（JAN順ソート・重複保護）するスクリプト（ローカル実行は `npm run promote`）
+- **`approve_collect_batch.py`** / **`data/last_collect_batch.json`** : 収集レポートに出た商品だけを公開するワンタップ用。他の下書きは残す
 - **`generate_collect_summary.py`** : GitHub Actions 実行結果の Summary 画面に、追加商品の詳細（商品名・容量・JAN・タグ・説明文・公式URL・画像・要確認メモ）と該当行・編集画面リンクを出力する
 - **`sync_google_sheet.py` / `scripts/google_apps_script.gs`** : Google スプレッドシートとの双方向同期（`products_auto` 編集タブ・`products_existing` 参照タブ・スマホ用 `操作パネル`）。導入手順は `docs/GOOGLE_SHEETS_SETUP.md` を参照
 - **`.github/workflows/auto_discover_publish.yml`** : GitHub Actions 自動運用ワークフロー。`data/theme_list.txt` 更新 push で `auto_discover.py` → `auto_collect_all.py` → `csv_to_json.py` を自動実行し、新規JANが1件以上あれば `theme_list.txt` を空にして自動コミット（0件なら保持）。`data/products.csv` 更新 push では `csv_to_json.py` のみ実行
+- **`.github/workflows/approve_report_batch.yml`** : Summary レポート確認後に、そのレポート分のJANだけを承認・公開する手動ワークフロー
 - **`check_links.py`** : `products.csv` の画像URL（`img`）と公式ページURL（`a8`）の生死チェック（`npm run check:links`）。ビルドには使わない。実行ごとに確認用の`check_links_report.html`（Git管理外）も出力する
 - **`jan_list.csv`** : `auto_collect_all.py` に読み込ませるJANコードの入力リスト（1行1コード、使い切り）
 - **`name_list.csv`** : `collect_from_names.py` の入力。見出しは `brand,name`。容量は書かない。実行後は空にならない

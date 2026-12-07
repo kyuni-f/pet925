@@ -61,8 +61,12 @@ def promote_approved_products(
     products_csv=PRODUCT_CSV,
     products_auto_csv=PRODUCTS_AUTO_CSV,
     summary_json_path=None,
+    only_jans=None,
 ):
-    """products_auto.csv の承認済み行を products.csv へ移動する。"""
+    """products_auto.csv の承認済み行を products.csv へ移動する。
+
+    only_jans を渡すと、その JAN だけを統合対象にする（他の ok 行は auto 側に残す）。
+    """
     main_fields, main_rows = _read_csv_dicts(products_csv, DEFAULT_MAIN_FIELDS)
     auto_fields, auto_rows = _read_csv_dicts(products_auto_csv, DEFAULT_AUTO_FIELDS)
 
@@ -71,6 +75,13 @@ def promote_approved_products(
         for r in main_rows
         if normalize_jan(r.get("jan", "")) not in ("", "#")
     }
+    only_jan_set = None
+    if only_jans is not None:
+        only_jan_set = {
+            normalize_jan(j)
+            for j in only_jans
+            if normalize_jan(j) not in ("", "#")
+        }
 
     promoted = []
     skipped_duplicates = []
@@ -86,6 +97,10 @@ def promote_approved_products(
             continue
 
         jan = normalize_jan(row.get("jan", ""))
+        if only_jan_set is not None and jan not in only_jan_set:
+            remaining_auto_rows.append(row)
+            continue
+
         if jan and jan != "#" and jan in existing_main_jans:
             skipped_duplicates.append({"jan": jan, "name": name})
             continue
@@ -135,12 +150,26 @@ def main(argv=None):
     parser.add_argument("--products-csv", default=PRODUCT_CSV)
     parser.add_argument("--products-auto-csv", default=PRODUCTS_AUTO_CSV)
     parser.add_argument("--summary-json", default="")
+    parser.add_argument(
+        "--only-jans",
+        default="",
+        help="カンマ区切りJAN。指定時はそのJANの承認済み行だけを統合する",
+    )
     args = parser.parse_args(argv)
+
+    only_jans = None
+    if str(args.only_jans or "").strip():
+        only_jans = [
+            normalize_jan(part)
+            for part in str(args.only_jans).replace(" ", ",").split(",")
+            if normalize_jan(part) not in ("", "#")
+        ]
 
     result = promote_approved_products(
         products_csv=args.products_csv,
         products_auto_csv=args.products_auto_csv,
         summary_json_path=args.summary_json or None,
+        only_jans=only_jans,
     )
     if result["promoted"] or result["skipped_duplicates"]:
         print(
