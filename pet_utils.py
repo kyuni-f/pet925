@@ -64,9 +64,57 @@ CARE_FEATURE_GROUPS = (
     ("皮膚", "スキン", "ダーマ", "被毛"),
     ("避妊", "去勢", "ステアライズド"),
     ("グレインフリー", "穀物不使用", "穀類不使用"),
-    ("デンタル", "歯石", "歯垢", "オーラル"),
+    (
+        "デンタル",
+        "デンタルケア",
+        "歯石",
+        "歯垢",
+        "オーラル",
+        "歯の健康",
+        "歯みがき",
+        "歯磨き",
+        "歯と歯ぐき",
+        "oral",
+        "t/d",
+    ),
     ("関節", "モビリティ"),
     ("消化", "胃腸", "お腹", "センシティブ"),
+)
+
+# 商品区分（将来 CSV 列名は「商品区分」を想定。「種類」=犬猫区分と衝突させない）
+PRODUCT_SEGMENT_FOOD = "food"
+PRODUCT_SEGMENT_SNACK = "snack"
+PRODUCT_SEGMENT_THERAPEUTIC = "therapeutic"
+PRODUCT_SEGMENTS = (
+    PRODUCT_SEGMENT_FOOD,
+    PRODUCT_SEGMENT_SNACK,
+    PRODUCT_SEGMENT_THERAPEUTIC,
+)
+
+# 拡張しやすい語彙リスト（順序: おやつ → 療法食 → それ以外は主食フード扱い）
+PRODUCT_SEGMENT_SNACK_TERMS = (
+    "おやつ",
+    "スナック",
+    "ジャーキー",
+    "ちゅ〜る",
+    "ちゅーる",
+    "チュール",
+    "かま",
+    "トリーツ",
+    "treat",
+    "treats",
+    "snack",
+    "snacks",
+    "ビスケット",
+    "クッキー",
+)
+PRODUCT_SEGMENT_THERAPEUTIC_TERMS = (
+    "療法食",
+    "食事療法食",
+    "プリスクリプション",
+    "prescription",
+    "ベテリナリー",
+    "veterinary diet",
 )
 
 
@@ -110,6 +158,64 @@ def care_features_match(query_text, candidate_text):
             if not any(term in c_norm for term in norm_group):
                 return False
     return True
+
+
+def detect_product_segment(text):
+    """
+    商品名などから商品区分を判定する。
+    戻り値: 'food' / 'snack' / 'therapeutic'
+    （用品はブログ化のため対象外。未判定は主食フード扱い）
+    """
+    norm = normalize_text(text)
+    if not norm:
+        return PRODUCT_SEGMENT_FOOD
+    for term in PRODUCT_SEGMENT_SNACK_TERMS:
+        term_norm = normalize_text(term)
+        if term_norm and term_norm in norm:
+            return PRODUCT_SEGMENT_SNACK
+    for term in PRODUCT_SEGMENT_THERAPEUTIC_TERMS:
+        term_norm = normalize_text(term)
+        if term_norm and term_norm in norm:
+            return PRODUCT_SEGMENT_THERAPEUTIC
+    return PRODUCT_SEGMENT_FOOD
+
+
+def theme_allowed_product_segments(theme):
+    """
+    テーマ文から許可する商品区分の集合を返す。
+    フード／おやつ／療法食のいずれも無いテーマは制限なし（None）。
+    """
+    norm = normalize_text(theme)
+    if not norm:
+        return None
+    wants_food = ("フード" in norm) or ("総合栄養" in norm)
+    wants_snack = any(
+        normalize_text(term) in norm
+        for term in ("おやつ", "スナック", "トリーツ", "treat", "snack")
+    )
+    wants_therapeutic = any(
+        normalize_text(term) in norm
+        for term in ("療法食", "食事療法", "プリスクリプション", "prescription")
+    )
+    if not (wants_food or wants_snack or wants_therapeutic):
+        return None
+    allowed = set()
+    if wants_food:
+        allowed.add(PRODUCT_SEGMENT_FOOD)
+    if wants_snack:
+        allowed.add(PRODUCT_SEGMENT_SNACK)
+    if wants_therapeutic:
+        allowed.add(PRODUCT_SEGMENT_THERAPEUTIC)
+    return allowed
+
+
+def product_segment_allowed_for_theme(theme, *texts):
+    """テーマの商品区分制限に、候補テキスト群のいずれかが合うか。制限なしなら常に True。"""
+    allowed = theme_allowed_product_segments(theme)
+    if allowed is None:
+        return True
+    blob = " ".join(str(t or "") for t in texts)
+    return detect_product_segment(blob) in allowed
 
 
 # ─────────────────────────────────────────────

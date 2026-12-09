@@ -1731,5 +1731,248 @@ class TestGoogleSheetSync(unittest.TestCase):
             self.assertFalse(os.path.exists(auto_csv))
 
 
+class TestDentalFoodThemeGuards(unittest.TestCase):
+    """テーマ「猫　デンタル　フード」でおやつ・テーマ外商品を除外し、主食デンタルは残す。"""
+
+    THEME = "猫　デンタル　フード"
+
+    def test_care_dictionary_covers_tooth_health_and_brushing_synonyms(self):
+        """ケア語辞書が『歯の健康』『歯みがき』等を検知し、非デンタル姉妹品を弾く。"""
+        import pet_utils
+
+        dental_group = next(g for g in pet_utils.CARE_FEATURE_GROUPS if "デンタル" in g)
+        for term in ("歯の健康", "歯みがき", "歯磨き", "歯と歯ぐき", "デンタルケア", "oral", "t/d"):
+            self.assertIn(term, dental_group)
+
+        # 候補名に『歯の健康ケア』があっても、楽天側が普通のおやつなら不一致
+        self.assertFalse(
+            pet_utils.care_features_match(
+                f"{self.THEME} 銀のスプーン 三ツ星グルメ おやつ にゃんSpoon 歯の健康ケア",
+                "銀のスプーン 三ツ星グルメ にゃんSpoon まぐろ味 ペースト",
+            )
+        )
+        self.assertTrue(
+            pet_utils.care_features_match(
+                f"{self.THEME} ロイヤルカナン デンタルケア",
+                "ロイヤルカナン デンタルケア 歯垢・歯石が気になる成猫用 ドライ",
+            )
+        )
+
+    def test_product_segment_detects_food_snack_therapeutic(self):
+        """商品区分はフード／おやつ／療法食の3区分で拡張できる形。"""
+        import pet_utils
+
+        self.assertEqual(
+            pet_utils.detect_product_segment(
+                "ロイヤルカナン デンタルケア 歯垢・歯石が気になる成猫用"
+            ),
+            pet_utils.PRODUCT_SEGMENT_FOOD,
+        )
+        self.assertEqual(
+            pet_utils.detect_product_segment("ピュリナ デンタライフ キャット デンタルケア スナック"),
+            pet_utils.PRODUCT_SEGMENT_SNACK,
+        )
+        self.assertEqual(
+            pet_utils.detect_product_segment("PETKISS ネコちゃんの歯みがきおやつ カニ風味かま"),
+            pet_utils.PRODUCT_SEGMENT_SNACK,
+        )
+        self.assertEqual(
+            pet_utils.detect_product_segment("ヒルズ プリスクリプション・ダイエット 猫用 t/d ドライ"),
+            pet_utils.PRODUCT_SEGMENT_THERAPEUTIC,
+        )
+        self.assertEqual(
+            pet_utils.theme_allowed_product_segments(self.THEME),
+            {pet_utils.PRODUCT_SEGMENT_FOOD},
+        )
+        self.assertFalse(
+            pet_utils.product_segment_allowed_for_theme(
+                self.THEME, "デンタライフ デンタルケア スナック"
+            )
+        )
+        self.assertTrue(
+            pet_utils.product_segment_allowed_for_theme(
+                self.THEME, "ロイヤルカナン デンタルケア 成猫用"
+            )
+        )
+        # テーマにおやつが含まれるときはおやつを許可
+        self.assertTrue(
+            pet_utils.product_segment_allowed_for_theme(
+                "猫 デンタル おやつ", "歯みがきおやつ かま"
+            )
+        )
+
+    def test_gemini_prompt_requires_main_meal_food_only_for_food_theme(self):
+        """フードテーマの Gemini 候補プロンプトに主食のみ制約が入る。"""
+        captured = {}
+
+        def fake_gemini(prompt, use_grounding=True, fallback_without_grounding=True):
+            captured["prompt"] = prompt
+            return {"products": []}, ""
+
+        with patch("auto_discover._gemini_json", side_effect=fake_gemini):
+            auto_discover.discover_products_by_theme(self.THEME, set(), target_count=5)
+
+        prompt = captured["prompt"]
+        self.assertIn("主食", prompt)
+        self.assertIn("おやつ", prompt)
+        self.assertIn("禁止", prompt)
+
+    def test_dental_food_theme_excludes_three_mismatched_jans_keeps_royal_canin(self):
+        """
+        不一致3件（にゃんSpoon / デンタライフ / PETKISS）を除外し、
+        ロイヤルカナン デンタルケア（3182550717182）だけ残す。
+        """
+        theme = self.THEME
+        # 楽天検索で返りうる商品（実運用で混ざったケースを模す）
+        rakuten_catalog = {
+            "銀のスプーン": [
+                {
+                    "productCode": "4520699694718",
+                    "productName": "銀のスプーン 三ツ星グルメ にゃんSpoon まぐろ味 10g×20本",
+                    "makerName": "ユニ・チャーム",
+                    "brandName": "銀のスプーン",
+                    "mediumImageUrl": "https://r.r10s.jp/nyanspoon.jpg",
+                }
+            ],
+            "デンタライフ": [
+                {
+                    "productCode": "0017800174558",
+                    "productName": "ピュリナ デンタライフ キャット デンタルケア スナック 51g",
+                    "makerName": "ネスレ日本",
+                    "brandName": "ピュリナ",
+                    "mediumImageUrl": "https://r.r10s.jp/dentalife.jpg",
+                }
+            ],
+            "ペットキッス": [
+                {
+                    "productCode": "4903351003033",
+                    "productName": "PETKISS ネコちゃんの歯みがきおやつ カニ風味かま 3本",
+                    "makerName": "ライオン",
+                    "brandName": "ペットキッス",
+                    "mediumImageUrl": "https://r.r10s.jp/petkiss.jpg",
+                }
+            ],
+            "ロイヤルカナン": [
+                {
+                    "productCode": "3182550717182",
+                    "productName": "ロイヤルカナン デンタルケア 歯垢・歯石が気になる成猫用 400g",
+                    "makerName": "ロイヤルカナン",
+                    "brandName": "ロイヤルカナン",
+                    "mediumImageUrl": "https://r.r10s.jp/rc-dental.jpg",
+                }
+            ],
+        }
+
+        # 候補名にスナック語が無くても楽天側がおやつのケース、およびケア語だけの姉妹品
+        cases = [
+            (
+                "銀のスプーン",
+                "三ツ星グルメ おやつ にゃんSpoon 歯の健康ケア",
+                "",
+                "4520699694718",
+            ),
+            (
+                "ピュリナ",
+                "デンタライフ キャット デンタルケア",
+                "",
+                "0017800174558",
+            ),
+            (
+                "ペットキッス",
+                "オーラルケア 歯みがき",
+                "",
+                "4903351003033",
+            ),
+            (
+                "ロイヤルカナン",
+                "デンタルケア",
+                "3182550717182",
+                "3182550717182",
+            ),
+        ]
+
+        def fake_search(keyword):
+            for key, products in rakuten_catalog.items():
+                if key in keyword or any(key in (p["productName"]) for p in products if key in keyword):
+                    return products, ""
+            for key, products in rakuten_catalog.items():
+                brand = products[0].get("brandName") or ""
+                maker = products[0].get("makerName") or ""
+                if key in keyword or brand in keyword or maker in keyword:
+                    return products, ""
+            # ブランド名でのヒット
+            for products in rakuten_catalog.values():
+                pname = products[0]["productName"]
+                if any(tok and tok in pname for tok in keyword.split()):
+                    # 緩い一致は避け、明示マップへ
+                    pass
+            if "銀のスプーン" in keyword or "にゃんSpoon" in keyword or "三ツ星" in keyword:
+                return rakuten_catalog["銀のスプーン"], ""
+            if "デンタライフ" in keyword or "ピュリナ" in keyword:
+                return rakuten_catalog["デンタライフ"], ""
+            if "ペットキッス" in keyword or "PETKISS" in keyword or "歯みがき" in keyword:
+                return rakuten_catalog["ペットキッス"], ""
+            if "ロイヤルカナン" in keyword or "デンタルケア" in keyword:
+                return rakuten_catalog["ロイヤルカナン"], ""
+            return [], ""
+
+        kept = []
+        rejected = []
+        with patch("auto_discover.search_by_keyword", side_effect=fake_search), \
+             patch("auto_discover.time.sleep"):
+            for brand, name, hinted, expected_reject_or_keep_jan in cases:
+                # 候補名段階でのおやつ除外
+                if not auto_discover.product_segment_allowed_for_theme(theme, name):
+                    rejected.append(expected_reject_or_keep_jan)
+                    continue
+                jan = ""
+                if hinted:
+                    # 初回JAN+検証相当: 楽天商品名で区分・ケアを見る
+                    prod = rakuten_catalog["ロイヤルカナン"][0]
+                    if auto_discover._rakuten_candidate_passes_theme_guards(
+                        theme, name, prod["productName"], prod
+                    ):
+                        jan = hinted
+                if not jan:
+                    jan, err = auto_discover.find_smallest_jan_via_rakuten(
+                        brand, name, theme=theme
+                    )
+                    if not jan:
+                        rejected.append(expected_reject_or_keep_jan)
+                        self.assertNotEqual(err, "")
+                        continue
+                kept.append(jan)
+
+        self.assertNotIn("4520699694718", kept)
+        self.assertNotIn("0017800174558", kept)
+        self.assertNotIn("4903351003033", kept)
+        self.assertEqual(kept, ["3182550717182"])
+        self.assertEqual(
+            set(rejected),
+            {"4520699694718", "0017800174558", "4903351003033"},
+        )
+
+    def test_find_smallest_jan_rejects_sister_product_without_care_terms(self):
+        """楽天検索成功後もテーマのケア目的一致が必須（歯ケア無しの姉妹品は落とす）。"""
+        sister = {
+            "productCode": "4520699694718",
+            "productName": "銀のスプーン 三ツ星グルメ にゃんSpoon まぐろ味 10g×20本",
+            "makerName": "ユニ・チャーム",
+            "brandName": "銀のスプーン",
+            "mediumImageUrl": "https://r.r10s.jp/nyanspoon.jpg",
+        }
+        # 候補名におやつ語を入れず、ケア語辞書ヒットだけでも楽天側にケア語が無ければ除外
+        with patch("auto_discover.search_by_keyword", return_value=([sister], "")), \
+             patch("auto_discover.time.sleep"), \
+             patch("auto_discover.choose_smallest", return_value=(sister, "", [sister["productName"]])):
+            jan, err = auto_discover.find_smallest_jan_via_rakuten(
+                "銀のスプーン",
+                "三ツ星グルメ にゃんSpoon",
+                theme=self.THEME,
+            )
+        self.assertEqual(jan, "")
+        self.assertNotEqual(err, "")
+
+
 if __name__ == "__main__":
     unittest.main()
