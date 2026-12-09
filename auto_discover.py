@@ -15,12 +15,15 @@ from pet_utils import (
     CARE_FEATURE_GROUPS,
     care_features_match,
     compact_norm,
+    detect_product_segment,
     detect_species,
     has_opposite_species,
     load_dict_rows,
     normalize_jan,
     normalize_text,
+    product_segment_allowed_for_theme,
     resolve_target_species,
+    theme_allowed_product_segments,
 )
 from auto_collect_all import (
     WEIGHT_RE,
@@ -101,13 +104,38 @@ def load_existing_products():
     return existing_jans, existing_names
 
 
+def _theme_form_prompt_constraint(theme):
+    """テーマの商品区分に合わせた Gemini 向け制約文を返す。"""
+    allowed = theme_allowed_product_segments(theme)
+    if allowed is None:
+        return ""
+    if allowed == {"food"}:
+        return (
+            "【商品形態の制約】テーマは主食フード向けです。"
+            "総合栄養食・主食（ドライ／ウェット）のみを挙げてください。"
+            "おやつ・スナック・ジャーキー・ちゅ〜る・チュール・かま・トリーツ等は禁止です。"
+            "療法食・食事療法食・プリスクリプションも今回は禁止です（主食フードのみ）。"
+        )
+    parts = []
+    if "food" in allowed:
+        parts.append("総合栄養食・主食フード")
+    if "snack" in allowed:
+        parts.append("おやつ・スナック類")
+    if "therapeutic" in allowed:
+        parts.append("療法食・食事療法食")
+    joined = "／".join(parts) if parts else "テーマに合う商品"
+    return f"【商品形態の制約】候補は次の区分に合うものだけにしてください: {joined}。"
+
+
 def discover_products_by_theme(theme, exclude_names, target_count=DEFAULT_THEME_LIMIT):
     candidate_limit = min(max(target_count * 2 + 4, 8), MAX_THEME_LIMIT)
+    form_constraint = _theme_form_prompt_constraint(theme)
     prompt = f"""あなたは日本国内のペットフード商品リサーチ担当です。
 次のテーマに合う日本国内で流通する定番・人気商品を、楽天カタログ照合の予備候補も含めて必ず{candidate_limit}件前後挙げてください（最終的な採用目標は{target_count}件です。テーマ内に「3件」等の記載があっても候補リストは多めに{candidate_limit}件出力してください）。
 既存登録の商品名は候補から除外してください。
 name には容量（1kg、500g等）や「ドライ」「食事療法食」などの補足語を入れず、短いシリーズ名・商品名にしてください。
 各商品について、日本国内で流通する単品・最小容量（お試しサイズ）の13桁JANコードが検索で確認できた場合のみ jan に入れ、確認できない・不確かな場合は空文字 "" にしてください（推測・捏造は禁止）。
+{form_constraint}
 
 【テーマ】{theme}
 【既存商品名（除外）】{", ".join(sorted(exclude_names)[:80]) or "なし"}
@@ -214,6 +242,23 @@ def _build_rakuten_search_queries(brand, name, target_species=""):
     return queries
 
 
+def _rakuten_candidate_passes_theme_guards(theme, query_name, product_name, product=None):
+    """楽天候補がテーマのケア目的・商品区分に合うかを判定する。"""
+    pname = product_name or ""
+    care_query = f"{theme or ''} {query_name or ''}".strip()
+    desc = ""
+    brand_name = ""
+    if isinstance(product, dict):
+        desc = str(product.get("productDescription") or product.get("description") or "")
+        brand_name = str(product.get("brandName") or "")
+    care_candidate = f"{pname} {brand_name} {desc}".strip()
+    if care_query and not _care_features_match(care_query, care_candidate):
+        return False
+    if not product_segment_allowed_for_theme(theme, query_name, pname, desc):
+        return False
+    return True
+
+
 def find_smallest_jan_via_rakuten(brand, name, theme=""):
     """楽天 Product Search API だけで最小容量の13桁JANを探す（Gemini追加消費なし）。"""
     brand = (brand or "").strip()
@@ -222,6 +267,9 @@ def find_smallest_jan_via_rakuten(brand, name, theme=""):
 
     if theme and has_opposite_species(name, detect_species(theme)):
         return "", "テーマと逆の動物種の候補のため除外しました"
+    if not product_segment_allowed_for_theme(theme, name):
+        segment = detect_product_segment(name)
+        return "", f"テーマの商品区分（主食フード等）と一致しない候補のため除外しました（区分: {segment}）"
 
     queries = _build_rakuten_search_queries(brand, name, target_species=target_species)
     species_ok_products = []
@@ -256,7 +304,9 @@ def find_smallest_jan_via_rakuten(brand, name, theme=""):
     picked, _reason, _ = choose_smallest(species_ok_products, brand, name)
     if picked:
         jan = product_jan(picked)
-        if jan:
+        pname = catalog_name(picked)
+        # choose_smallest 成功後も、テーマのケア目的・商品区分一致を必須にする
+        if jan and _rakuten_candidate_passes_theme_guards(theme, name, pname, picked):
             return jan, ""
 
     # choose_smallest の厳格一致で見つからない場合は、ブランド一致＋語句一致で最小容量を選ぶ
@@ -276,7 +326,8 @@ def find_smallest_jan_via_rakuten(brand, name, theme=""):
         jan = product_jan(product)
         if not jan:
             continue
-        if not _care_features_match(name, pname):
+        # 照合キーは name だけでなく theme + name（validate_jan_with_rakuten と同じ）
+        if not _rakuten_candidate_passes_theme_guards(theme, name, pname, product):
             continue
         compact_pname = _compact_norm(pname)
         is_match = False
@@ -364,6 +415,10 @@ def main():
             if has_opposite_species(name, theme_species):
                 print(f"      ⏭️ テーマと逆の動物種の候補を除外: {name}")
                 continue
+            if not product_segment_allowed_for_theme(theme, name):
+                segment = detect_product_segment(name)
+                print(f"      ⏭️ テーマの商品区分と不一致のため除外（{segment}）: {name}")
+                continue
 
             jan = ""
             via = ""
@@ -380,8 +435,16 @@ def main():
                     theme=theme,
                 )
                 if verified:
-                    jan = hinted_jan
-                    via = "初回JAN+楽天検証"
+                    verified_name = verified.get("name") or ""
+                    if not product_segment_allowed_for_theme(theme, name, verified_name):
+                        segment = detect_product_segment(f"{name} {verified_name}")
+                        print(
+                            f"      ⏭️ 初回JAN検証後の商品区分不一致のため除外（{segment}）: "
+                            f"{verified_name or name}"
+                        )
+                    else:
+                        jan = hinted_jan
+                        via = "初回JAN+楽天検証"
                 elif verify_err:
                     print(f"      [初回JAN検証] {verify_err}")
 
@@ -417,8 +480,13 @@ def main():
                 if not jan:
                     print(f"      ⚠️ JAN未特定: {found.get('reason') or '不明'}")
                     continue
-                if has_opposite_species(found.get("product_name") or "", target_species):
-                    print(f"      ⏭️ Gemini補完結果が逆の動物種のため除外: {found.get('product_name')}")
+                found_name = found.get("product_name") or ""
+                if has_opposite_species(found_name, target_species):
+                    print(f"      ⏭️ Gemini補完結果が逆の動物種のため除外: {found_name}")
+                    continue
+                if not product_segment_allowed_for_theme(theme, name, found_name):
+                    segment = detect_product_segment(f"{name} {found_name}")
+                    print(f"      ⏭️ Gemini補完結果の商品区分不一致のため除外（{segment}）: {found_name or name}")
                     continue
                 via = "Gemini補完"
 
