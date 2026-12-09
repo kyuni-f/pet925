@@ -1,6 +1,6 @@
 # pet925 管理マニュアル（現行仕様）
 
-日々の運用手順です（手順の正本はこのファイル）。言葉の意味は `docs/GLOSSARY.md`、いまの仕様要約と「なぜそう作ったか」は `docs/PROJECT_SUMMARY.md`（先頭の「現行仕様と運用フロー」）、AI に CSV を作らせるときのルールは `docs/AI_INSTRUCTIONS.md` を見てください。
+日々の運用手順です（手順の正本はこのファイル）。言葉の意味は `docs/GLOSSARY.md`、いまの仕様要約と「なぜそう作ったか」は `docs/PROJECT_SUMMARY.md`（先頭の「現行仕様と運用フロー」）、番号付き開発日記の全文は `docs/DEVELOPMENT_LOG.md`、AI に CSV を作らせるときのルールは `docs/AI_INSTRUCTIONS.md` を見てください。
 
 ---
 
