@@ -25,7 +25,7 @@
 | 承認・同期 | `promote_approved_products.py` / `approve_collect_batch.py` / `sync_google_sheet.py` / `scripts/google_apps_script.gs` |
 | Actions | `.github/workflows/auto_discover_publish.yml` / `approve_report_batch.yml` / `sync_google_sheet.yml` |
 | テスト | `tests/`（Jest 42件・Python unittest 42件） |
-| ドキュメント | `docs/MANUAL.md` / `GLOSSARY.md` / `PROJECT_SUMMARY.md` / `DEVELOPMENT_LOG.md` / `AI_INSTRUCTIONS.md` / `GOOGLE_SHEETS_SETUP.md` |
+| ドキュメント | `docs/MANUAL.md` / `GLOSSARY.md` / `PROJECT_SUMMARY.md` / `AI_INSTRUCTIONS.md` / `GOOGLE_SHEETS_SETUP.md` |
 
 ## 🛠 開発者コマンド
 ```bash
@@ -103,12 +103,12 @@ git push -u origin 作業用ブランチ名
 AI（Gemini等）を使用してデータ作成やコード修正を行う際は、以下の専用ドキュメントを参照してください。
 - **用語集（初心者向け）**: プロジェクト固有の言葉と、HTML/CSS/JS/Python などの一般用語は `docs/GLOSSARY.md` を参照。
 - **商品データの作成依頼**: CSVデータの生成ルールとプロンプトは `docs/AI_INSTRUCTIONS.md` を参照。
-- **開発コンテキストの共有**: いまの仕様要約は `docs/PROJECT_SUMMARY.md`、番号付き開発日記の全文は `docs/DEVELOPMENT_LOG.md` を参照。
+- **開発コンテキストの共有**: いまの仕様とこれまでの判断の要約は `docs/PROJECT_SUMMARY.md` を参照（詳細な旧日記は git 履歴）。
 - **運用マニュアル（現行仕様・運用マップ）**: 日々の管理手順は `docs/MANUAL.md` を参照。
 
 ## ✅ プロジェクトの進捗 (Status)
 
-いまの仕様・運用フロー・経緯の要約は [`docs/PROJECT_SUMMARY.md`](docs/PROJECT_SUMMARY.md)、番号付き開発日記の全文は [`docs/DEVELOPMENT_LOG.md`](docs/DEVELOPMENT_LOG.md) を見てください。
+いまの仕様・運用フロー・経緯の要約は [`docs/PROJECT_SUMMARY.md`](docs/PROJECT_SUMMARY.md) を見てください。
 
 ### 主要なマイルストーン
 - **基盤**: 10万件対応 Web Worker 検索 & Python ビルド

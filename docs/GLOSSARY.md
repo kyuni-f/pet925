@@ -5,7 +5,7 @@
 - **前半**: このサイト固有の言葉（ファイル名、データの列、コマンド）
 - **後半**: プログラミング一般の言葉（言語、関数、型、エラーなど）
 
-手順の詳細は `docs/MANUAL.md`、いまの仕様要約と「なぜ」は `docs/PROJECT_SUMMARY.md`、番号付き開発日記の全文は `docs/DEVELOPMENT_LOG.md` を見てください。
+手順の詳細は `docs/MANUAL.md`、いまの仕様とこれまでの判断の要約は `docs/PROJECT_SUMMARY.md` を見てください。
 
 ---
 
@@ -271,7 +271,7 @@ CSV の列の意味:
 | 検索画面の「よく検索されているワード」を変えたい | `data/popular_searches.csv` → ビルド。スマホのみ。GA4 は見るだけ。自動出力はしない |
 | カードのバッジやサンプル文言を変えたい | `data/products.csv` の `label` / `promo` → ビルド。絞り込みボタンにはまだ出ない |
 | 運用の手順 | `docs/MANUAL.md` |
-| 「なぜこう作ったか」／いまの仕様の要約 | `docs/PROJECT_SUMMARY.md`（先頭の「現行仕様と運用フロー」）。番号日記の全文は `docs/DEVELOPMENT_LOG.md` |
+| 「なぜこう作ったか」／いまの仕様の要約 | `docs/PROJECT_SUMMARY.md`（先頭の「現行仕様と運用フロー」。詳細な旧日記は git 履歴） |
 
 ---
 
