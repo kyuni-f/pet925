@@ -1490,13 +1490,43 @@ def _gemini_json(
     return (None, last_err, []) if with_grounding_chunks else (None, last_err)
 
 
-def _ordered_allowed_tags(raw_tags, allowed_tags):
+AGE_TAG_KEYS = ("all_ages", "puppy", "adult", "senior")
+
+# ブランド名に含まれる「ダイエット」は体重管理タグではない
+_BRAND_DIET_PHRASE_RE = re.compile(
+    r"プリスクリプション[・･\s]*ダイエット|"
+    r"サイエンス[・･\s]*ダイエット|"
+    r"ドクターズ[・･\s]*ダイエット|"
+    r"prescription\s*diet|"
+    r"science\s*diet|"
+    r"dr\.?\s*'?s\s*diet",
+    re.I,
+)
+
+
+def _mask_brand_diet_phrases(text):
+    """『プリスクリプション・ダイエット』等を伏せ、体重管理の『ダイエット』だけ残す。"""
+    return _BRAND_DIET_PHRASE_RE.sub(" ", text or "")
+
+
+def _ordered_allowed_tags(raw_tags, allowed_tags, source_text=None):
+    """
+    許可タグだけを TAG_ORDER 順に並べる。
+    年齢タグが2つ以上あるときは矛盾として落とす。
+    source_text があるときだけ動物種タグを本文に合わせて補正する
+    （タグキーだけを渡すと dog/cat が消えるため、本文無しでは補正しない）。
+    """
     found = []
     for value in raw_tags or []:
         key = normalize_text(value)
         if key and key in allowed_tags and key not in found:
             found.append(key)
-    found = align_species_tags(found, " ".join(found))
+    if source_text:
+        found = align_species_tags(found, source_text)
+    # 年齢タグは1つだけ。adult+senior など矛盾は付けない（assign_tags_from_facts と同じ方針）
+    age_hits = [key for key in found if key in AGE_TAG_KEYS]
+    if len(age_hits) > 1:
+        found = [key for key in found if key not in AGE_TAG_KEYS]
     ordered = []
     for key in TAG_ORDER:
         if key in found and key not in ordered:
@@ -1613,7 +1643,8 @@ Google検索連携を使ってメーカー公式情報を確認し、薬機法�
 - 禁止語（絶対に使わない）: {banned_list}
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
 - 公式情報にない内容を追加しない
-- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
+- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうちちょうど1つ）を分かる範囲で含める（複数の年齢タグは禁止）
+- diet は体重管理・減量・肥満向けのときだけ付ける。「プリスクリプション・ダイエット」「サイエンス・ダイエット」などブランド名の一部では付けない
 - official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLや画像・静的ファイルURLは除外。見つからなければ空文字）
 
 JSONのみ:
@@ -1718,7 +1749,8 @@ Google検索連携を使って以下の{len(items)}商品のメーカー公式�
 - 禁止語（絶対に使わない）: {banned_list}
 - 言い換え例: 「腎臓病」→「腎臓の健康維持」、「膀胱炎」→「下部尿路の健康維持」、「治療」→「食事管理のサポート」
 - 公式情報にない内容を追加しない
-- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうち1つ）を分かる範囲で含める
+- tags は許可タグからのみ選ぶ。対象動物（dog または cat）と、年齢区分（puppy/adult/senior/all_ages のうちちょうど1つ）を分かる範囲で含める（複数の年齢タグは禁止）
+- diet は体重管理・減量・肥満向けのときだけ付ける。「プリスクリプション・ダイエット」「サイエンス・ダイエット」などブランド名の一部では付けない
 - official_url はメーカー公式の商品ページURL（楽天・Amazon・Yahoo等のモールURLや画像・静的ファイルURLは除外。見つからなければ空文字）
 
 JSONのみ:
@@ -1960,14 +1992,29 @@ def assign_tags_from_facts(badges, paragraph, description, allowed_tags):
         found.append("cat")
     found.extend(ages)
 
-    def add_cond(tag, badge_words, shared_words):
-        if _has_any(badges, badge_words):
+    # ブランド名の「〜ダイエット」は体重管理タグの根拠にしない
+    diet_badges = _mask_brand_diet_phrases(badges)
+    diet_page = _mask_brand_diet_phrases(page)
+    diet_description = _mask_brand_diet_phrases(description)
+
+    def add_cond(tag, badge_words, shared_words, badge_text=None, page_text=None, desc_text=None):
+        badge_src = badges if badge_text is None else badge_text
+        page_src = page if page_text is None else page_text
+        desc_src = description if desc_text is None else desc_text
+        if _has_any(badge_src, badge_words):
             found.append(tag)
-        elif description and _has_any(description, shared_words) and _has_any(page, shared_words):
+        elif desc_src and _has_any(desc_src, shared_words) and _has_any(page_src, shared_words):
             found.append(tag)
 
     add_cond("gf", ("穀類不使用", "穀物不使用", "グレインフリー"), ("穀類不使用", "穀物不使用", "グレインフリー"))
-    add_cond("diet", ("ダイエット", "肥満", "減量", "体重管理"), ("肥満", "減量", "ダイエット", "体重管理"))
+    add_cond(
+        "diet",
+        ("ダイエット", "肥満", "減量", "体重管理"),
+        ("肥満", "減量", "ダイエット", "体重管理"),
+        badge_text=diet_badges,
+        page_text=diet_page,
+        desc_text=diet_description,
+    )
     add_cond("lamb", ("ラム", "子羊"), ("ラム", "子羊"))
     add_cond("skin", ("皮膚", "被毛"), ("皮膚", "被毛"))
     add_cond("digestive", ("消化", "お腹", "胃腸"), ("消化", "お腹", "胃腸", "食物アレルギー"))
@@ -2067,12 +2114,12 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
             notes.append("説明文を確定できませんでした。既存の説明文を残します")
 
         tag_list = copy_data.get("tags") or []
-        tag_list = align_species_tags(tag_list, f"{display_name} {description}")
-        ordered_tags = [tag for tag in TAG_ORDER if tag in tag_list and tag in allowed_tags]
-        for tag in tag_list:
-            if tag in allowed_tags and tag not in ordered_tags:
-                ordered_tags.append(tag)
-        tag_list = ordered_tags
+        # 商品名・説明文で動物種を補正し、年齢矛盾があれば落とす
+        tag_list = _ordered_allowed_tags(
+            tag_list,
+            allowed_tags,
+            source_text=f"{display_name} {description}",
+        )
         if tag_list:
             tags = " ".join(tag_list)
             write_tags = True
@@ -2088,6 +2135,9 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
     if not write_desc and existing_desc:
         description = existing_desc
         write_desc = False
+    size = extract_weight(shop_name)
+    if not size and copy_data:
+        size = extract_weight(copy_data.get("official_name") or "")
     return {
         "name": display_name,
         "desc": description,
@@ -2095,7 +2145,7 @@ def _finalize_copy_result(copy_data, reason, shop_name, existing_row, allowed_ta
         "tags": tags,
         "write_tags": write_tags,
         "official_url": official_url,
-        "size": extract_weight(shop_name),
+        "size": size,
         "notes": notes,
     }
 
@@ -2331,13 +2381,18 @@ def auto_assign_tags(product_name, maker_name, rules_map, allowed_tags):
     戻り値: ["dog", "adult", "gf", ...] のリスト
     """
     tags = set()
-    check_text = normalize_text(f"{maker_name or ''} {product_name or ''}")
+    raw_check = f"{maker_name or ''} {product_name or ''}"
+    # diet 判定用はブランド名の「〜ダイエット」を伏せる
+    diet_masked = normalize_text(_mask_brand_diet_phrases(raw_check))
+    check_text = normalize_text(raw_check)
 
     # 1. rules.csv のキーワードマッチング
     for tag_id, keywords in rules_map.items():
+        tag_key = normalize_text(tag_id)
+        match_text = diet_masked if tag_key == "diet" else check_text
         for kw in keywords:
-            if kw in check_text:
-                tags.add(normalize_text(tag_id))
+            if kw in match_text:
+                tags.add(tag_key)
                 break
 
     # 2. 年齢判定
@@ -2365,8 +2420,8 @@ def auto_assign_tags(product_name, maker_name, rules_map, allowed_tags):
         tags.add('dog')
         tags.add('cat')
 
-    # 許可タグのみフィルタ
-    return sorted([t for t in tags if t in allowed_tags])
+    # 許可タグのみフィルタし、年齢矛盾があれば落とす
+    return _ordered_allowed_tags(sorted(tags), allowed_tags)
 
 def merge_into_existing(existing_row, new_data, fieldnames):
     """
