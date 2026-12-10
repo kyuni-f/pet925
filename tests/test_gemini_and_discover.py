@@ -999,6 +999,99 @@ class TestWeightExtraction(unittest.TestCase):
             auto_collect_all.GEMINI_API_KEY = orig_key
 
 
+class TestDietBrandAndAgeTagGuards(unittest.TestCase):
+    """ブランド名の『〜ダイエット』誤タグと、年齢タグの二重付けを防ぐ。"""
+
+    ALLOWED = {
+        "dog", "cat", "all_ages", "puppy", "adult", "senior",
+        "tear", "diet", "kidney", "urinary", "skin", "joint",
+        "tooth", "appetite", "gf", "digestive", "lamb",
+    }
+
+    def test_mask_brand_diet_phrases(self):
+        masked = auto_collect_all._mask_brand_diet_phrases(
+            "ヒルズ プリスクリプション・ダイエット 猫用 t/d 成猫"
+        )
+        self.assertNotIn("ダイエット", masked)
+        self.assertIn("ヒルズ", masked)
+        # 本物の体重管理表現は残る
+        kept = auto_collect_all._mask_brand_diet_phrases("満腹感ダイエット 減量サポート")
+        self.assertIn("ダイエット", kept)
+
+    def test_assign_tags_ignores_prescription_diet_brand(self):
+        tags, notes = auto_collect_all.assign_tags_from_facts(
+            "キャットフード 成猫 プリスクリプション・ダイエット",
+            "歯と歯ぐきの健康を維持する特別療法食です。",
+            "愛猫の歯と歯ぐきの健康を維持する特別療法食です。",
+            self.ALLOWED,
+        )
+        self.assertIn("cat", tags)
+        self.assertIn("adult", tags)
+        self.assertNotIn("diet", tags)
+        self.assertEqual(notes, [])
+
+    def test_assign_tags_keeps_real_weight_diet(self):
+        tags, _notes = auto_collect_all.assign_tags_from_facts(
+            "ドッグフード 成犬 ダイエット 体重管理",
+            "肥満気味の犬の体重管理をサポートします。",
+            "肥満気味の愛犬の体重管理をサポートするフードです。",
+            self.ALLOWED,
+        )
+        self.assertIn("diet", tags)
+
+    def test_ordered_allowed_tags_drops_conflicting_ages(self):
+        ordered = auto_collect_all._ordered_allowed_tags(
+            ["cat", "adult", "senior", "kidney", "appetite"],
+            self.ALLOWED,
+        )
+        self.assertIn("cat", ordered)
+        self.assertIn("kidney", ordered)
+        self.assertNotIn("adult", ordered)
+        self.assertNotIn("senior", ordered)
+
+    def test_auto_assign_tags_skips_science_diet_brand(self):
+        rules = {"diet": ["ダイエット", "減量", "肥満", "体重"]}
+        tags = auto_collect_all.auto_assign_tags(
+            "ヒルズ サイエンス・ダイエット 猫用 毛玉軽減 成猫用",
+            "ヒルズ",
+            rules,
+            self.ALLOWED,
+        )
+        self.assertIn("cat", tags)
+        self.assertIn("adult", tags)
+        self.assertNotIn("diet", tags)
+
+    def test_finalize_size_falls_back_to_official_name(self):
+        """楽天商品名に容量が無くても、公式名からサイズを拾う。"""
+        orig_key = auto_collect_all.GEMINI_API_KEY
+        try:
+            auto_collect_all.GEMINI_API_KEY = "dummy"
+            with patch("auto_collect_all.probe_official_page_url", side_effect=lambda u, **_k: u), \
+                 patch("auto_collect_all.is_valid_official_url", return_value=True):
+                res = auto_collect_all._finalize_copy_result(
+                    {
+                        "official_name": "腎臓サポート スペシャル 500g",
+                        "official_url": "https://www.royalcanin.com/jp/cats/products/vet-products/renal-special-3949",
+                        "safe_desc_ja": "慢性腎臓病の猫のためにリンを制限し、食欲に配慮した香りで食事をサポートする食事療法食です。",
+                        "tags": ["cat", "adult", "senior", "kidney"],
+                        "source_urls": [],
+                        "needs_review": False,
+                        "review_reason": "",
+                    },
+                    "",
+                    "ロイヤルカナン 猫用 腎臓サポート スペシャル",
+                    None,
+                    self.ALLOWED,
+                )
+            self.assertEqual(res["size"], "500g")
+            # 年齢二重は落とす
+            self.assertNotIn("adult", res["tags"].split())
+            self.assertNotIn("senior", res["tags"].split())
+            self.assertIn("kidney", res["tags"].split())
+        finally:
+            auto_collect_all.GEMINI_API_KEY = orig_key
+
+
 class TestOfficialUrlAssetGuard(unittest.TestCase):
     def test_is_static_asset_url_and_is_valid_official_url(self):
         """画像や静的アセット（大文字小文字・クエリ・フラグメント含む）およびモールURLを除外する。"""
